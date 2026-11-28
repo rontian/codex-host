@@ -45,6 +45,8 @@ services:
   relay:
     image: codexhost-relay:local
     container_name: codexhost-relay
+    environment:
+      CODEXHOST_RELAY_DEBUG: ${CODEXHOST_RELAY_DEBUG:-0}
     build:
       args:
         NODE_IMAGE: ${RELAY_NODE_IMAGE:-node:24-alpine}
@@ -75,6 +77,7 @@ RELAY_DOMAIN=codex.rontian.top
 RELAY_NODE_IMAGE=node:24-alpine
 RELAY_APK_MIRROR=https://mirrors.aliyun.com/alpine
 RELAY_NPM_REGISTRY=https://registry.npmmirror.com
+CODEXHOST_RELAY_DEBUG=0
 ```
 
 | 变量 | 必填 | 默认值 | 说明 |
@@ -83,8 +86,9 @@ RELAY_NPM_REGISTRY=https://registry.npmmirror.com
 | RELAY_NODE_IMAGE | 否 | node:24-alpine | 构建及运行阶段的 Node 基础镜像 |
 | RELAY_APK_MIRROR | 否 | https://mirrors.aliyun.com/alpine | Alpine APK 镜像根地址 |
 | RELAY_NPM_REGISTRY | 否 | https://registry.npmmirror.com | npm ci / npm prune 使用的 registry |
+| CODEXHOST_RELAY_DEBUG | 否 | 0 | 运行时诊断日志，1 开启，0 关闭 |
 
-原有 .env 只包含 RELAY_DOMAIN 时，无须新增任何变量即可使用国内下载源。三个新增变量仅用于镜像构建，不是 Relay 运行时配置。Dockerfile 独立构建时默认使用官方源，国内镜像默认值由 override 提供。
+原有 .env 只包含 RELAY_DOMAIN 时，无须新增任何变量即可使用国内下载源。三个下载源变量仅用于镜像构建；DEBUG 是运行时配置。Dockerfile 独立构建时默认使用官方源，国内镜像默认值由 override 提供。
 
 若想恢复官方源，可显式设置：
 
@@ -225,10 +229,169 @@ RELAY_NODE_IMAGE=docker.1ms.run/library/node:24-alpine
 
 自建 Relay 默认不提供注册准入控制，知道控制地址的人可能注册使用；设备 Web 访问仍需要设备的访问令牌。不要公开登录链接、二维码、证书私钥或 /data 备份。共享 NPS/Stream 出口可能使 Relay 将多个客户端视为同一来源 IP，应关注连接频率限制和异常注册。
 
-截至本次记录，国内源构建已成功（36.9 秒），但容器因 package.json permission denied 反复重启。已修复运行镜像 /app 的可读与目录遍历权限，保留 root 所有权及非 root node 用户，并增加构建时读取检查。已固定 Compose 项目、镜像和容器名称；修复后的镜像构建、容器启动、NPS 连通和证书签发仍需 NAS 实测。
+2026-11-28 实测：首次构建 36.9 秒，因 package.json permission denied 重启循环；8fe4865 修复权限及命名后构建 11.1 秒，容器 running、RestartCount=0。控制域名 TLS、NPS、设备注册及设备公网 HTTPS 均通过。首次设备证书申请多次失败，调试版本重建后恢复，根因未确认。手机实际登录操作、续期和原网站回归尚无验收记录。
 
 上游说明：[自建中转](../../../docs/product/self-hosted-relay.md) · [Relay README](../README.md)。
 
-## 9. 设备证书调试日志
+## 9. DEBUG 日志管理
 
-在 deploy/.env 中增加或修改 `CODEXHOST_RELAY_DEBUG=1`（默认 0），然后执行 `docker compose up -d --build`。仅 restart 不会应用新的环境变量或源码。用 `docker logs -f --timestamps codexhost-relay 2>&1` 查看。重点观察 relay.listening、registration、acme.connect、acme.account、tls.route、device.route、forward 等事件。调试输出仅记录显式选择的元数据及错误类型/代码，不输出认证头、Token、私钥、请求体或任意异常消息。ACME HTTPS 内容仍为加密状态，服务端无法读取订单内部响应。完成排障后设置为 0 并执行 docker compose up -d。保留 /data 与客户端身份，不要反复绕过 CA 重试限制。
+在 deploy/.env 增加或修改 CODEXHOST_RELAY_DEBUG=1（默认 0，保留其他变量）。首次更新支持 DEBUG 的代码：
+
+```bash
+git pull --ff-only
+docker compose up -d --build
+docker exec codexhost-relay printenv CODEXHOST_RELAY_DEBUG
+docker logs -f --timestamps codexhost-relay 2>&1
+```
+
+预期返回 1 并出现 relay.listening。已有支持 DEBUG 的镜像时，切换 0/1 只需 docker compose up -d，无需构建；restart 不会应用新环境变量。排障结束改为 CODEXHOST_RELAY_DEBUG=0，再执行 docker compose up -d 和 printenv 验证。重建容器会短暂断线，但保留 /data 和 Mac 证书；常规 register/unregister 日志仍保留。Ctrl+C 退出日志跟踪不会停止容器。
+
+| 事件 | 诊断意义 |
+| --- | --- |
+| relay.listening | 监听成功，不代表证书就绪 |
+| registration.start / register / unregister | 开始注册、正式注册、注销 |
+| registration.error / registration.http2.error / registration.websocket.close | 注册、协议异常或关闭代码 |
+| acme.connect.request / dial / established | ACME 请求、出站连接、CONNECT 200 |
+| acme.connect.rejected / error / timeout / close | 隧道拒绝、异常、超时及关闭 |
+| acme.account.request / response | 外部账户凭据请求；无 EAB 时 404 可正常 |
+| tls.route / device.route | SNI、ALPN、设备在线及路由 |
+| forward.open / response / close | 转发、内部 HTTP/2 状态、双向字节数及 rstCode |
+| tcp.rejected / forward.rejected | 连接限制或配额方向，结合上下文判断 |
+
+```bash
+docker logs --since 15m codexhost-relay 2>&1 | grep -E 'acme\.|acme-tls/1|error|rejected|timeout'
+```
+
+不记录 Token、私钥、认证头或请求体；ACME HTTPS 内容加密，Relay 不能读取订单内部响应。日志共享前检查设备名及 IP。DEBUG 不是修复开关。
+
+## 10. 实战分阶段排障（2026-11-28）
+
+适用于控制域名正常但设备域名 TLS EOF、客户端显示暂时无法使用或二维码未生成。按顺序执行，已通过阶段无需反复检查。以下域名及 IP 为本次示例。NAS 路径不能在 Mac 执行。
+
+### A. NAS 容器与监听
+
+在 NAS deploy 目录执行：
+
+```bash
+docker compose ps
+docker inspect codexhost-relay --format 'Status={{.State.Status}} RestartCount={{.RestartCount}} ExitCode={{.State.ExitCode}}'
+docker exec codexhost-relay netstat -lnt
+ss -lntp | grep ':14443'
+docker logs --tail 50 codexhost-relay 2>&1
+```
+
+预期 running、无异常重启、容器 :::443、NAS 0.0.0.0:14443。Up 不等于证书就绪。权限错误按第 7 节修复。
+
+### B. DNS 与控制域名
+
+Mac：
+
+```bash
+dig +short relay.codex.rontian.top
+dig +short home.codex.rontian.top
+curl --noproxy '*' -v --connect-timeout 5 --max-time 15 https://relay.codex.rontian.top/
+```
+
+本次均解析至 124.223.93.235，控制域名 SSL certificate verify ok、HTTP 404 为正常。仅 TCP connected 不算通过。
+
+### C. 分层隔离 Nginx/NPS
+
+NAS 直接访问（保留域名及 SNI，绕过 VPS/NPS）：
+
+```bash
+for domain in relay.codex.rontian.top home.codex.rontian.top; do
+  curl --noproxy '*' -v --connect-timeout 5 --max-time 15 --connect-to "$domain:443:192.168.0.30:14443" "https://$domain/"
+done
+```
+
+必要时 VPS 直接测试 NPS 入口（补充命令，本次无独立执行记录）：
+
+```bash
+curl --noproxy '*' -v --connect-timeout 5 --max-time 15 --connect-to relay.codex.rontian.top:443:127.0.0.1:14443 https://relay.codex.rontian.top/
+```
+
+本次 NAS 直连与公网结果相同：relay 404、home TLS EOF。故不继续改 Nginx/NPS；这不能单独证明所有 ACME 验证流量正常。NPS 目标为 NAS 192.168.0.30:14443；VPS 127.0.0.1:14443 是服务端入口，两者不同。
+
+### D. 设备注册及日志
+
+NAS：
+
+```bash
+ls -lah /volume1/docker/codexhost-relay/data/
+cat /volume1/docker/codexhost-relay/data/names.json
+docker logs --tail 50 codexhost-relay 2>&1
+docker exec codexhost-relay netstat -nt
+```
+
+names.json 证明名称绑定，不代表在线；register 证明正式注册，ESTABLISHED 仅证明 TCP 连接。若日志读取异常再查：
+
+```bash
+docker inspect codexhost-relay --format '{{json .HostConfig.LogConfig}}'
+LOG_FILE="$(docker inspect codexhost-relay --format '{{.LogPath}}')"
+tail -n 50 "$LOG_FILE"
+```
+
+仅适用于 json-file 驱动及有权限读取的环境。此次普通 docker logs 与原始日志均正常，注册/注销与手动操作基本吻合。
+
+### E. ACME 出站与 Mac 代理
+
+NAS 容器内部：
+
+```bash
+docker exec codexhost-relay node -e 'fetch("https://acme-v02.api.letsencrypt.org/directory",{signal:AbortSignal.timeout(15000)}).then(r=>console.log("HTTP",r.status)).catch(e=>{console.error(e);process.exitCode=1})'
+```
+
+预期 HTTP 200；仅证明容器直接访问 CA，不代表认证 CONNECT 隧道成功。
+
+Mac：
+
+```bash
+codexhost --version
+env | grep -i proxy
+scutil --proxy
+lsof -nP -iTCP -sTCP:ESTABLISHED | grep -Ei 'node|codexhost'
+```
+
+当前 shell 无代理变量不代表后台进程无代理。必要时临时关闭系统代理/TUN，重启 CodexHost 并重新启用中转进行一次对照；本次关闭代理仍失败，不再重复此操作。CLI 0.28.2 为当时 npm 最新版；Relay 内部版本 0.0.0 不可直接比较。
+
+### F. Mac 设备证书及退避
+
+```bash
+RELAY_DIR="$HOME/.codexhost/web/remote-relay/endpoints/relay.codex.rontian.top"
+ls -lah "$RELAY_DIR"
+if [ -f "$RELAY_DIR/certificate-state.json" ]; then cat "$RELAY_DIR/certificate-state.json"; fi
+```
+
+failures 在每轮开始时增加，不单独证明已经失败；validationFailures=0 不代表验证成功；retryAt 为毫秒时间戳，detail 可能缺失。paused / retryAfter 表示暂停或 CA 退避信息。优先界面关闭中转再启用一次，源码会重置本地退避并保留 retryAfter；不要反复重置或绕过 CA 限制。保留 identity.pem、acme-account.pem、certificate-key.pem、NAS names.json 和控制证书。
+
+如需观察 TLS-ALPN-01（仅挑战激活期间有意义）：
+
+```bash
+openssl s_client -connect home.codex.rontian.top:443 -servername home.codex.rontian.top -alpn acme-tls/1 -showcerts </dev/null
+```
+
+无 peer certificate 时 Verify return code 0 不代表成功；非挑战期间 EOF 也不能证明转发故障。
+
+### G. DEBUG 定位设备证书
+
+按第 9 节开启 DEBUG，再在 Mac 关闭并启用一次中转。重点检查 acme.connect.established status=200、device.route online=true、forward.response status=200、forward.close 的 upload/download/rstCode。CONNECT 200 仅证明隧道已建立，内部 HTTP/2 200 不代表设备 HTTPS 200；双向流量也不单独证明证书签发。若服务端均正常而证书仍未生成，需进一步诊断客户端 ACME 阶段。Mac Web Server stdout 本次指向 /dev/null，stderr 为 PIPE，普通终端无详细日志。
+
+### H. 最终验收
+
+Mac：
+
+```bash
+openssl x509 -in "$HOME/.codexhost/web/remote-relay/endpoints/relay.codex.rontian.top/certificate.pem" -noout -subject -issuer -dates
+curl --noproxy '*' -v --connect-timeout 5 --max-time 15 https://home.codex.rontian.top/
+```
+
+设备证书 CN/SAN 应匹配 home，证书校验成功，未带 Token 返回 HTTP 401 和 CodexHost 登录页面为预期。客户端显示绿色跨网络连接、设备域名、点击查看二维码和复制登录链接，表明远程地址就绪；二维码默认隐藏是安全设计。自建中转与同一 Wi-Fi 可以同时启用。远程主机列表不是 Relay 配置入口。最后用手机移动网络扫码登录并验证实际任务操作，不公开登录链接或 Token。
+
+## 11. 本次故障及恢复记录
+
+- 镜像下载 402、APK 下载慢：基础镜像和 APK/npm 镜像源参数化。
+- 运行权限失败及 Compose 名称冲突风险：8fe4865 修复并实测容器稳定。
+- 设备名称 home 正常注册，但设备 TLS EOF，Mac certificate-state.json 多次进入退避、无 detail；公网与 NAS 直连表现一致，关闭代理仍失败。
+- cb40dd1 增加服务端诊断；重新构建容器后观察到 ACME CONNECT 200、设备在线、双向转发正常。Mac 最终生成 certificate.pem，状态文件消失。
+- 2026-11-28 本地 UTC+8 约 17:46 恢复；控制证书签发者 Let's Encrypt YE1，设备证书 YE2，均于 2027-02-26 到期。公网设备 TLS 1.3、HTTP/2 401 登录页、客户端绿色连接及二维码入口实测通过。
+- 未改变证书申请协议或网络配置；恢复原因未确认。容器内存状态清理、临时 CA/连接异常均仅为假设，不将 DEBUG 当作修复。保留诊断能力，正常使用时关闭 DEBUG。
