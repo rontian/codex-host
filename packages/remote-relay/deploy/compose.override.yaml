@@ -2,6 +2,11 @@
 # Requires Docker Compose 2.24.4 or later for !override.
 services:
   relay:
+    build:
+      args:
+        NODE_IMAGE: ${RELAY_NODE_IMAGE:-node:24-alpine}
+        APK_MIRROR: ${RELAY_APK_MIRROR:-https://mirrors.aliyun.com/alpine}
+        NPM_REGISTRY: ${RELAY_NPM_REGISTRY:-https://registry.npmmirror.com}
     ports: !override
       - "14443:443"
     volumes: !override

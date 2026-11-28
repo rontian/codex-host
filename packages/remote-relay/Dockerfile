@@ -1,7 +1,12 @@
-FROM node:24-alpine AS build
+ARG NODE_IMAGE=node:24-alpine
+FROM ${NODE_IMAGE} AS build
+ARG APK_MIRROR=https://dl-cdn.alpinelinux.org/alpine
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV NPM_CONFIG_REGISTRY=${NPM_REGISTRY}
 WORKDIR /app
 
-RUN apk add --no-cache patch
+RUN sed -i -E "s|https?://dl-cdn\\.alpinelinux\\.org/alpine|${APK_MIRROR}|g" /etc/apk/repositories \
+  && apk add --no-cache patch
 COPY package.json package-lock.json ./
 COPY packages/remote-relay/package.json packages/remote-relay/package.json
 COPY patches/acme-client@5.4.0.patch patches/acme-client@5.4.0.patch
@@ -24,7 +29,7 @@ COPY packages/remote-relay/src packages/remote-relay/src
 RUN npm run build --workspace=@codexhost/remote-relay \
   && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
-FROM node:24-alpine AS runtime
+FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/packages/remote-relay/package.json ./packages/remote-relay/package.json
