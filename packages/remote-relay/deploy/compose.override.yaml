@@ -5,6 +5,8 @@ services:
   relay:
     image: codexhost-relay:local
     container_name: codexhost-relay
+    environment:
+      CODEXHOST_RELAY_DEBUG: ${CODEXHOST_RELAY_DEBUG:-0}
     build:
       args:
         NODE_IMAGE: ${RELAY_NODE_IMAGE:-node:24-alpine}

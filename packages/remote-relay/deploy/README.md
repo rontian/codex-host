@@ -228,3 +228,7 @@ RELAY_NODE_IMAGE=docker.1ms.run/library/node:24-alpine
 截至本次记录，国内源构建已成功（36.9 秒），但容器因 package.json permission denied 反复重启。已修复运行镜像 /app 的可读与目录遍历权限，保留 root 所有权及非 root node 用户，并增加构建时读取检查。已固定 Compose 项目、镜像和容器名称；修复后的镜像构建、容器启动、NPS 连通和证书签发仍需 NAS 实测。
 
 上游说明：[自建中转](../../../docs/product/self-hosted-relay.md) · [Relay README](../README.md)。
+
+## 9. 设备证书调试日志
+
+在 deploy/.env 中增加或修改 `CODEXHOST_RELAY_DEBUG=1`（默认 0），然后执行 `docker compose up -d --build`。仅 restart 不会应用新的环境变量或源码。用 `docker logs -f --timestamps codexhost-relay 2>&1` 查看。重点观察 relay.listening、registration、acme.connect、acme.account、tls.route、device.route、forward 等事件。调试输出仅记录显式选择的元数据及错误类型/代码，不输出认证头、Token、私钥、请求体或任意异常消息。ACME HTTPS 内容仍为加密状态，服务端无法读取订单内部响应。完成排障后设置为 0 并执行 docker compose up -d。保留 /data 与客户端身份，不要反复绕过 CA 重试限制。

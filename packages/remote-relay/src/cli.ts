@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { debug } from "./log.js";
 import { parseArgs } from "node:util";
 import { createRelay } from "./index.js";
 import { selfHostedNames } from "./names.js";
@@ -48,4 +49,6 @@ const relay = createRelay({
     ? {}
     : { ipBanDuration: Number(values["ip-ban-duration"]) }),
 });
-relay.server.listen(Number(values.port));
+relay.server.listen(Number(values.port), () => {
+  debug("relay.listening", { domain: values.domain, controlHost: values["control-host"] ?? `relay.${values.domain}`, port: Number(values.port), node: process.version });
+});

@@ -1,3 +1,4 @@
+import { debug, errorFields } from "./log.js";
 import { readFileSync } from "node:fs";
 import {
   createServer as createHttpServer,
@@ -99,7 +100,10 @@ export function createRelay(options: RelayOptions) {
     { ...(options.cert ? credentials() : {}), ALPNProtocols: ["http/1.1"] },
     (socket) => http.emit("connection", socket),
   );
-  tls.on("tlsClientError", (_error, socket) => socket.destroy());
+  tls.on("tlsClientError", (error, socket) => {
+    debug("control.tls.error", errorFields(error));
+    socket.destroy();
+  });
   const certificates = options.cert
     ? undefined
     : new ControlCertificate(tls, controlHost, options.dataDir ?? "./data");
@@ -126,6 +130,7 @@ export function createRelay(options: RelayOptions) {
       !connectionRate.allow(socket.remoteAddress) ||
       (maxConnections !== undefined && sockets.size >= maxConnections)
     ) {
+      debug("tcp.rejected", { ip: socket.remoteAddress, connections: sockets.size });
       socket.destroy();
       return;
     }
@@ -136,6 +141,7 @@ export function createRelay(options: RelayOptions) {
     void readClientHello(socket)
       .then(({ servername, alpn }) => {
         const hostname = servername.toLowerCase();
+        debug("tls.route", { hostname, alpn, ip: socket.remoteAddress });
         if (hostname === controlHost) {
           if (alpn.length === 1 && alpn[0] === "acme-tls/1") {
             if (certificates?.verifying) certificates.challenge.emit("connection", socket);
@@ -149,6 +155,7 @@ export function createRelay(options: RelayOptions) {
         const name = hostname.endsWith(suffix) ? hostname.slice(0, -suffix.length) : "";
         const agent = isDnsLabel(name) ? agents.get(name) : undefined;
         const usage = usageByName.get(name);
+        debug("device.route", { name, online: !!agent, hasUsage: !!usage });
         if (!agent || !usage) {
           socket.destroy();
           return;
@@ -163,7 +170,10 @@ export function createRelay(options: RelayOptions) {
           options.onConnection,
         );
       })
-      .catch(() => socket.destroy());
+      .catch((error: unknown) => {
+        debug("tls.route.error", errorFields(error));
+        socket.destroy();
+      });
   });
   const cleanupConnections = setInterval(() => connectionRate.prune(), 60_000);
   cleanupConnections.unref();

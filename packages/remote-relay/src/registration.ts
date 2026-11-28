@@ -2,7 +2,7 @@ import { createPublicKey, randomBytes, verify } from "node:crypto";
 import { connect, type ClientHttp2Session } from "node:http2";
 import type { Socket } from "node:net";
 import { createWebSocketStream, WebSocket } from "ws";
-import { log } from "./log.js";
+import { debug, errorFields, log } from "./log.js";
 import type { RelayOptions } from "./index.js";
 import type { CertificateRequests } from "./certificate-requests.js";
 import { Usage } from "./usage.js";
@@ -56,6 +56,7 @@ export function registerAgent(
   options: RelayOptions & { controlHost: string },
   ip: string | undefined,
 ): void {
+  debug("registration.start", { ip });
   const duplex = createWebSocketStream(ws);
   const session = connect("http://relay", {
     createConnection: () => duplex,
@@ -70,6 +71,7 @@ export function registerAgent(
     phones: new Set(),
     authentications: new Map(),
     close(code) {
+      debug("registration.close", { name, ip, code });
       unregister(code === closeCodes.replaced ? "replace" : "unregister");
       ws.close(code);
     },
@@ -148,7 +150,8 @@ export function registerAgent(
   ws.on("pong", () => {
     pong = true;
   });
-  ws.once("close", () => {
+  ws.once("close", (code) => {
+    debug("registration.websocket.close", { name, ip, code });
     clearTimeout(timeout);
     clearInterval(heartbeat);
     unregister();
@@ -160,9 +163,9 @@ export function registerAgent(
     unregister();
     ws.terminate();
   };
-  ws.on("error", abort);
-  duplex.on("error", abort);
-  session.on("error", abort);
+  ws.on("error", (error) => { debug("registration.websocket.error", errorFields(error)); abort(); });
+  duplex.on("error", (error) => { debug("registration.duplex.error", errorFields(error)); abort(); });
+  session.on("error", (error) => { debug("registration.http2.error", errorFields(error)); abort(); });
   session.once("goaway", abort);
   session.once("close", () => {
     unregister();
@@ -259,7 +262,8 @@ export function registerAgent(
       log("register", name, ip);
       options.onConnection?.({ type: "computer", state: "online", name, ip, time: Date.now() });
       if (usage.exceeded) agent.notifyQuota();
-    } catch {
+    } catch (error) {
+      debug("registration.error", { name, ...errorFields(error) });
       agent.close(1000);
     }
   });

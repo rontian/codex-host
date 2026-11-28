@@ -6,7 +6,7 @@ import { headers, paths } from "./protocol.js";
 import type { Agent } from "./registration.js";
 import type { TokenBucket } from "./bandwidth.js";
 import type { Usage } from "./usage.js";
-import { log } from "./log.js";
+import { debug, errorFields, log } from "./log.js";
 
 /** Idle deadline for a non-ACME-validation phone connection; refreshed on each forwarded byte. */
 const IDLE_TIMEOUT_MS = 30 * 60_000;
@@ -22,6 +22,7 @@ export function forward(
 ): void {
   const validation = usage.exceeded && acme;
   if (agent.phones.size >= 32 || (usage.exceeded && (!validation || usage.acmeRemaining === 0))) {
+    debug("forward.rejected", { name, acme, connections: agent.phones.size, quotaExceeded: usage.exceeded });
     socket.destroy();
     return;
   }
@@ -35,6 +36,7 @@ export function forward(
     [headers.clientPort]: String(socket.remotePort),
     [headers.connectionId]: id,
   });
+  debug("forward.open", { name, acme, id });
   agent.phones.add(socket);
   const connection = {
     type: "phone" as const,
@@ -73,16 +75,18 @@ export function forward(
     }
     if (validation && (bytes >= 64 * 1024 || usage.acmeRemaining === 0)) abort();
   };
-  socket.on("error", abort);
-  stream.on("error", abort);
+  socket.on("error", (error) => { debug("forward.socket.error", { id, ...errorFields(error) }); abort(); });
+  stream.on("error", (error) => { debug("forward.stream.error", { id, ...errorFields(error) }); abort(); });
   stream.on("aborted", abort);
   stream.on("response", (response) => {
+    debug("forward.response", { id, status: response[":status"] });
     if (response[":status"] !== 200) abort();
   });
   stream.once("close", () => {
     if (stream.rstCode !== 0) abort();
   });
   socket.once("close", () => {
+    debug("forward.close", { id, name, acme, ...totals, rstCode: stream.rstCode });
     clearTimeout(deadline);
     agent.phones.delete(socket);
     agent.authentications.delete(id);

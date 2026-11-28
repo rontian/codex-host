@@ -1,3 +1,4 @@
+import { debug, errorFields } from "./log.js";
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { connect } from "node:net";
@@ -54,6 +55,8 @@ export class CertificateRequests {
 
   async account(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const registration = this.authenticate(request.headers.authorization);
+    debug("acme.account.request", { name: registration?.name, authenticated: !!registration });
+    response.once("finish", () => debug("acme.account.response", { name: registration?.name, status: response.statusCode }));
     if (!registration) {
       response.writeHead(401).end();
       return;
@@ -71,7 +74,8 @@ export class CertificateRequests {
       } else {
         response.writeHead(503).end();
       }
-    } catch {
+    } catch (error) {
+      debug("acme.account.error", errorFields(error));
       response.writeHead(503).end();
     }
   }
@@ -79,9 +83,11 @@ export class CertificateRequests {
   tunnel(request: IncomingMessage, socket: Duplex, head: Buffer): void {
     socket.on("error", () => socket.destroy());
     const reject = (status: number, reason: string) => {
+      debug("acme.connect.rejected", { status, reason });
       socket.end(`HTTP/1.1 ${status} ${reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
     };
     const registration = this.authenticate(request.headers["proxy-authorization"]);
+    debug("acme.connect.request", { name: registration?.name, authenticated: !!registration });
     if (!registration) return reject(407, "Proxy Authentication Required");
     const { hostname, port } = this.target;
     if (request.url?.toLowerCase() !== `${hostname}:${port || 443}`) {
@@ -89,10 +95,13 @@ export class CertificateRequests {
     }
     if (registration.tunnels.size >= 4) return reject(429, "Too Many Requests");
 
+    debug("acme.connect.dial", { name: registration.name, hostname, port: port || "443" });
     const target = connect({ host: hostname.replace(/^\[|\]$/g, ""), port: Number(port || 443) });
     let connected = false;
+    let closeLogged = false;
     let idle: NodeJS.Timeout | undefined;
     const close = () => {
+      if (!closeLogged) { debug("acme.connect.close", { name: registration.name, connected }); closeLogged = true; }
       clearTimeout(connectTimeout);
       clearTimeout(idle);
       registration.tunnels.delete(close);
@@ -105,16 +114,23 @@ export class CertificateRequests {
       reject(502, "Bad Gateway");
       target.destroy();
     };
-    const connectTimeout = setTimeout(failed, 10_000);
+    const connectTimeout = setTimeout(() => {
+      debug("acme.connect.timeout", { name: registration.name });
+      failed();
+    }, 10_000);
     connectTimeout.unref();
     registration.tunnels.add(close);
     socket.once("close", close);
-    target.on("error", () => (connected ? close() : failed()));
+    target.on("error", (error) => {
+      debug("acme.connect.error", { name: registration.name, ...errorFields(error) });
+      if (connected) close(); else failed();
+    });
     target.once("close", () => {
       if (connected) close();
     });
     target.once("connect", () => {
       connected = true;
+      debug("acme.connect.established", { name: registration.name, status: 200 });
       clearTimeout(connectTimeout);
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       idle = setTimeout(close, 60_000);
