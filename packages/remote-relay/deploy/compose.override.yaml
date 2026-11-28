@@ -1,0 +1,6 @@
+# NAS deployment: keep the container TLS listener on 443.
+# Requires Docker Compose 2.24.4 or later for !override.
+services:
+  relay:
+    ports: !override
+      - "14443:443"
