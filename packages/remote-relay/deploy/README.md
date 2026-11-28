@@ -7,7 +7,7 @@
 | 文件 | 用途 |
 | --- | --- |
 | `compose.yaml` | 上游基础配置，保持不变 |
-| `compose.override.yaml` | NAS 部署覆盖：端口、持久化目录、构建镜像及下载源 |
+| `compose.override.yaml` | NAS 部署覆盖：项目、镜像及容器名称、端口、持久化目录、构建镜像及下载源 |
 | `../Dockerfile` | 两阶段构建，增加 NODE_IMAGE、APK_MIRROR、NPM_REGISTRY 参数 |
 | `.env` | 本地部署参数，不提交 Git |
 
@@ -40,8 +40,11 @@ Docker Compose 默认自动加载同目录下的 compose.yaml 和 compose.overri
 当前 override：
 
 ```yaml
+name: codexhost-relay
 services:
   relay:
+    image: codexhost-relay:local
+    container_name: codexhost-relay
     build:
       args:
         NODE_IMAGE: ${RELAY_NODE_IMAGE:-node:24-alpine}
@@ -149,6 +152,23 @@ Relay 控制地址为 https://relay.codex.rontian.top，设备地址为 https://
 
 ## 6. 验证及更新
 
+### 从旧 deploy 项目迁移（仅首次）
+
+旧配置默认使用目录名 deploy 作为 Compose 项目名，可能与其他服务（例如 javboss）共用项目标签。新配置固定项目名 codexhost-relay、镜像 codexhost-relay:local、容器 codexhost-relay，默认网络为 codexhost-relay_default。不要对旧 deploy 项目执行 down 或 --remove-orphans，以免影响其他服务。
+
+先检查旧容器身份，再仅停止并删除旧 Relay 容器：
+
+```bash
+docker inspect deploy-relay-1 --format '{{index .Config.Labels "com.docker.compose.service"}} {{index .Config.Labels "com.docker.compose.project"}}'
+# 仅确认输出为 relay deploy 后执行：
+docker stop deploy-relay-1
+docker rm deploy-relay-1
+```
+
+然后按下方更新命令构建启动。无需迁移 bind mount 数据，也无需新增 .env 参数。旧镜像可暂时保留；不要清理共用网络或其他服务。
+
+### 常规验证
+
 ```bash
 docker compose ps
 docker compose port relay 443
@@ -187,6 +207,7 @@ Docker registry、Alpine APK 源、npm registry 是不同的下载环节，Docke
 | 本地镜像存在但仍请求远程 metadata | BuildKit 可能仍解析远程镜像信息；检查 docker buildx ls |
 | apk add --no-cache patch 很慢 | 检查 RELAY_APK_MIRROR、容器构建网络及 DNS |
 | npm ci 很慢 | 检查 RELAY_NPM_REGISTRY、lockfile 中非标准下载地址和构建网络 |
+| ERR_INVALID_PACKAGE_CONFIG: /app/packages/remote-relay/package.json permission denied | 运行阶段文件读取权限不足；已增加 chmod -R a+rX /app，并在 USER node 后增加可读性检查，重新构建验证 |
 | /data EACCES | 检查宿主机目录、UID/GID 1000 权限和 NAS ACL |
 | 443 / 14443 绑定失败 | 检查 Compose 最终配置和宿主机端口占用 |
 
@@ -204,6 +225,6 @@ RELAY_NODE_IMAGE=docker.1ms.run/library/node:24-alpine
 
 自建 Relay 默认不提供注册准入控制，知道控制地址的人可能注册使用；设备 Web 访问仍需要设备的访问令牌。不要公开登录链接、二维码、证书私钥或 /data 备份。共享 NPS/Stream 出口可能使 Relay 将多个客户端视为同一来源 IP，应关注连接频率限制和异常注册。
 
-截至本次记录，override、相对数据目录和构建参数修改已提交；基础镜像拉取成功，旧构建曾卡在 APK 下载。新增镜像源的实际构建、容器启动、NPS 连通和证书签发仍需 NAS 实测，不视为已通过。
+截至本次记录，国内源构建已成功（36.9 秒），但容器因 package.json permission denied 反复重启。已修复运行镜像 /app 的可读与目录遍历权限，保留 root 所有权及非 root node 用户，并增加构建时读取检查。已固定 Compose 项目、镜像和容器名称；修复后的镜像构建、容器启动、NPS 连通和证书签发仍需 NAS 实测。
 
 上游说明：[自建中转](../../../docs/product/self-hosted-relay.md) · [Relay README](../README.md)。

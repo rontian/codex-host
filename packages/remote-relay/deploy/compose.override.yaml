@@ -1,7 +1,10 @@
 # NAS deployment: keep the container TLS listener on 443.
 # Requires Docker Compose 2.24.4 or later for !override.
+name: codexhost-relay
 services:
   relay:
+    image: codexhost-relay:local
+    container_name: codexhost-relay
     build:
       args:
         NODE_IMAGE: ${RELAY_NODE_IMAGE:-node:24-alpine}
