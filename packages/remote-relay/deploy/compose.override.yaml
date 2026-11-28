@@ -5,4 +5,5 @@ services:
     ports: !override
       - "14443:443"
     volumes: !override
-      - /volume1/docker/codexhost-relay/data:/data
+      # Keep private keys and persistent state outside the source/build context.
+      - ../../../../codexhost-relay/data:/data
