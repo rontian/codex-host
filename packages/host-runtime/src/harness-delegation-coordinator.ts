@@ -21,6 +21,9 @@ import {
   harnessIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
+  harnessThinkingOptionIdSchema,
+  roleSlugSchema,
+  type AgentRole,
   type HarnessDelegationDefault,
 } from "@codexhost/shared-contracts";
 
@@ -63,11 +66,23 @@ import {
   type ExternalThreadRepository,
 } from "./external-thread-repository.js";
 import type { ExternalThread, ExternalThreadRuntime } from "./external-thread-runtime.js";
+import { startWithDelegationWorktree } from "./delegation-worktree.js";
+import { roleThreadStartup } from "./role-threads.js";
+import type { RoleStore } from "./role-store.js";
+
+type ResolvedStart = DelegationStartInput & { harnessId: RoutedHarnessId };
 
 const IMPLICIT_DEDUPLICATION_MS = 30_000;
 const NATIVE_REF_TIMEOUT_MS = 10_000;
 
-type ParentMetadata = { cwd?: string; title?: string };
+type ParentMetadata = {
+  cwd?: string;
+  title?: string;
+  projectId?: string;
+};
+type ReadSharedParent = (
+  threadId: string,
+) => Promise<(ParentMetadata & { harnessId: RoutedHarnessId }) | null>;
 type ReadDelegationDefault = (
   harnessId: RoutedHarnessId,
 ) => Promise<HarnessDelegationDefault | undefined>;
@@ -95,7 +110,7 @@ function terminal(status: DelegationThreadSnapshot["status"]): boolean {
 }
 
 function taskDigest(
-  input: Pick<DelegationStartInput, "task" | "thinkingOptionId"> & {
+  input: Pick<DelegationStartInput, "task" | "thinkingOptionId" | "roleSlug"> & {
     cwd: string;
     model: HarnessModelRef | undefined;
   },
@@ -104,6 +119,7 @@ function taskDigest(
     .update(
       JSON.stringify({
         task: input.task,
+        ...(input.roleSlug ? { roleSlug: input.roleSlug } : {}),
         cwd: path.resolve(input.cwd),
         model: input.model ? [input.model.id, input.model.serviceTier ?? null] : null,
         thinkingOptionId: input.thinkingOptionId ?? null,
@@ -171,25 +187,36 @@ export class HarnessDelegationCoordinator {
     thread: ExternalThread,
     text: string,
     turnId: string,
+    sourceHostId?: string,
   ) => Promise<void>;
-  readonly #steerExternalTurn: (thread: ExternalThread, text: string) => Promise<string>;
+  readonly #steerExternalTurn: (
+    thread: ExternalThread,
+    text: string,
+    sourceHostId?: string,
+  ) => Promise<string>;
   readonly #notifyThreadStarted: (thread: JsonObject) => Promise<void>;
   readonly #notifyTreeChanged: (threadId: string) => void;
   readonly #readDelegationDefault: ReadDelegationDefault | undefined;
+  readonly #roles: Pick<RoleStore, "get"> | undefined;
   readonly #inspectOfficial: (input: HarnessInspectInput) => Promise<HarnessInspectResult>;
   readonly #readOfficial: (input: ThreadReadInput) => Promise<DelegationThreadSnapshot>;
   readonly #exportOfficial: ((input: ThreadExportInput) => Promise<ThreadExportResult>) | undefined;
   readonly #sendOfficial: (input: ThreadSendInput) => Promise<ThreadSendResult>;
   readonly #cancelOfficial: (input: ThreadCancelInput) => Promise<ThreadCancelResult>;
   readonly #startOfficial: (
-    input: DelegationStartInput & { parentThreadId: string; cwd: string; title: string },
+    input: ResolvedStart & { parentThreadId: string; cwd: string; title: string },
     resolveConfiguration: ResolveOfficialConfiguration,
+    readParent: () => Promise<{ harnessId: RoutedHarnessId; projectId?: string }>,
+    role?: AgentRole,
   ) => Promise<DelegationStartResult>;
   readonly #listOfficial: (input: ThreadListInput) => Promise<DelegationThreadListResult>;
-  readonly #officialThreadMetadata: (threadId: string) => Promise<ParentMetadata>;
+  readonly #sharedParentMetadata: ReadSharedParent | undefined;
+  readonly #officialThreadMetadata: (threadId: string) => Promise<ParentMetadata | null>;
   readonly #activeOfficialParents: () => string[];
+  readonly #activeOfficialThreads: () => string[];
   readonly #externalThreadBusy: (thread: ExternalThread) => boolean;
   readonly #externalQueueWaiting: (thread: ExternalThread) => boolean;
+  readonly #externalThreadActive: (thread: ExternalThread) => boolean;
   readonly #pendingQuestions: (threadId: string) => DelegationPendingQuestion[];
 
   constructor(input: {
@@ -207,26 +234,37 @@ export class HarnessDelegationCoordinator {
       requestedThinkingOptionId?: HarnessThinkingOptionId;
       restoredState?: HarnessSessionState;
     }): ExternalThread;
-    startExternalTurn(thread: ExternalThread, text: string, turnId: string): Promise<void>;
-    steerExternalTurn(thread: ExternalThread, text: string): Promise<string>;
+    startExternalTurn(
+      thread: ExternalThread,
+      text: string,
+      turnId: string,
+      sourceHostId?: string,
+    ): Promise<void>;
+    steerExternalTurn(thread: ExternalThread, text: string, sourceHostId?: string): Promise<string>;
     notifyThreadStarted(thread: JsonObject): Promise<void>;
     notifyTreeChanged(threadId: string): void;
     readDelegationDefault?: ReadDelegationDefault;
+    roles?: Pick<RoleStore, "get">;
     inspectOfficial(input: HarnessInspectInput): Promise<HarnessInspectResult>;
     readOfficial(input: ThreadReadInput): Promise<DelegationThreadSnapshot>;
     exportOfficial?(input: ThreadExportInput): Promise<ThreadExportResult>;
     sendOfficial(input: ThreadSendInput): Promise<ThreadSendResult>;
     cancelOfficial(input: ThreadCancelInput): Promise<ThreadCancelResult>;
     startOfficial(
-      input: DelegationStartInput & { parentThreadId: string; cwd: string; title: string },
+      input: ResolvedStart & { parentThreadId: string; cwd: string; title: string },
       resolveConfiguration: ResolveOfficialConfiguration,
+      readParent: () => Promise<{ harnessId: RoutedHarnessId; projectId?: string }>,
+      role?: AgentRole,
     ): Promise<DelegationStartResult>;
     listOfficial(input: ThreadListInput): Promise<DelegationThreadListResult>;
-    officialThreadMetadata(threadId: string): Promise<ParentMetadata>;
+    sharedParentMetadata?: ReadSharedParent;
+    officialThreadMetadata(threadId: string): Promise<ParentMetadata | null>;
     activeOfficialParents(): string[];
+    activeOfficialThreads?: () => string[];
     externalThreadBusy(thread: ExternalThread): boolean;
     /** Desktop or Web follow-ups are queued (running or paused) and own the next Turn. */
     externalQueueWaiting(thread: ExternalThread): boolean;
+    externalThreadActive?: (thread: ExternalThread) => boolean;
     pendingQuestions(threadId: string): DelegationPendingQuestion[];
   }) {
     this.#adapters = input.adapters;
@@ -239,6 +277,7 @@ export class HarnessDelegationCoordinator {
     this.#notifyThreadStarted = input.notifyThreadStarted;
     this.#notifyTreeChanged = input.notifyTreeChanged;
     this.#readDelegationDefault = input.readDelegationDefault;
+    this.#roles = input.roles;
     this.#inspectOfficial = input.inspectOfficial;
     this.#readOfficial = input.readOfficial;
     this.#exportOfficial = input.exportOfficial;
@@ -246,10 +285,13 @@ export class HarnessDelegationCoordinator {
     this.#cancelOfficial = input.cancelOfficial;
     this.#startOfficial = input.startOfficial;
     this.#listOfficial = input.listOfficial;
+    this.#sharedParentMetadata = input.sharedParentMetadata;
     this.#officialThreadMetadata = input.officialThreadMetadata;
     this.#activeOfficialParents = input.activeOfficialParents;
+    this.#activeOfficialThreads = input.activeOfficialThreads ?? input.activeOfficialParents;
     this.#externalThreadBusy = input.externalThreadBusy;
     this.#externalQueueWaiting = input.externalQueueWaiting;
+    this.#externalThreadActive = input.externalThreadActive ?? input.externalThreadBusy;
     this.#pendingQuestions = input.pendingQuestions;
   }
 
@@ -281,6 +323,42 @@ export class HarnessDelegationCoordinator {
 
   async start(input: DelegationStartInput): Promise<DelegationStartResult> {
     validateStart(input);
+    let role: AgentRole | undefined;
+    if (input.roleSlug !== undefined) {
+      const slug = roleSlugSchema.safeParse(input.roleSlug);
+      if (!slug.success)
+        throw new DelegationControlError("INVALID_ARGUMENT", "Role slug is invalid");
+      role = (await this.#roles?.get(slug.data)) ?? undefined;
+      if (!role)
+        throw new DelegationControlError("ROLE_NOT_FOUND", `Role '${slug.data}' was not found`);
+    }
+    const harnessId = input.harnessId ?? role?.harnessId;
+    if (typeof harnessId !== "string" || !harnessId.trim()) {
+      throw new DelegationControlError("INVALID_ARGUMENT", "A Harness or Role is required");
+    }
+    const roleForHarness = role !== undefined && harnessId === role.harnessId ? role : undefined;
+    const model = input.model ?? roleForHarness?.model;
+    const thinkingOptionId =
+      input.thinkingOptionId ??
+      (roleForHarness?.thinkingOptionId !== undefined
+        ? harnessThinkingOptionIdSchema.parse(roleForHarness.thinkingOptionId)
+        : undefined);
+    const resolved: ResolvedStart = {
+      ...input,
+      harnessId,
+      ...(model === undefined ? {} : { model }),
+      ...(thinkingOptionId === undefined ? {} : { thinkingOptionId }),
+    };
+    if (input.worktree !== undefined || input.base !== undefined) {
+      return startWithDelegationWorktree(
+        { cwd: input.cwd, branch: input.worktree, base: input.base },
+        (cwd) => this.#startResolved({ ...resolved, ...(cwd ? { cwd } : {}) }, role),
+      );
+    }
+    return this.#startResolved(resolved, role);
+  }
+
+  async #startResolved(input: ResolvedStart, role?: AgentRole): Promise<DelegationStartResult> {
     // An external client or remote peer has no local workspace of its own for the child to inherit.
     if (isSyntheticOrigin(input.parentThreadId) && !input.cwd)
       throw new DelegationControlError(
@@ -290,14 +368,27 @@ export class HarnessDelegationCoordinator {
           : "--cwd is required when an external client starts work without a parent Thread",
       );
     const parentThreadId = await this.#resolveParent(input.parentThreadId);
-    const parent = await this.#parentMetadata(parentThreadId);
-    const selectedCwd = input.cwd ?? parent.cwd ?? process.cwd();
     const title = delegationTitle(input);
     if (input.harnessId === "codex") {
+      const inheritedParent = input.cwd
+        ? undefined
+        : await this.#parentMetadata(parentThreadId, "codex");
+      const selectedCwd = input.cwd ?? inheritedParent?.cwd ?? process.cwd();
       const startInput = { ...input, parentThreadId, cwd: selectedCwd, title };
       // The official owner resolves preferences only after checking the original request digest.
-      const result = await this.#startOfficial(startInput, (model, inspected) =>
-        this.#resolveConfiguration(startInput, model, inspected && Promise.resolve(inspected)),
+      const result = await this.#startOfficial(
+        startInput,
+        (model, inspected) =>
+          this.#resolveConfiguration(startInput, model, inspected && Promise.resolve(inspected)),
+        async () => {
+          const parent = inheritedParent ?? (await this.#parentMetadata(parentThreadId, "codex"));
+          const sameDirectory = parent.cwd && path.relative(parent.cwd, selectedCwd) === "";
+          return {
+            harnessId: parent.harnessId,
+            ...(sameDirectory && parent.projectId ? { projectId: parent.projectId } : {}),
+          };
+        },
+        role,
       );
       return {
         ...result,
@@ -307,6 +398,8 @@ export class HarnessDelegationCoordinator {
       };
     }
     const targetHarnessId = input.harnessId;
+    const parent = await this.#parentMetadata(parentThreadId, targetHarnessId);
+    const selectedCwd = input.cwd ?? parent.cwd ?? process.cwd();
     const adapter = this.#adapters.get(targetHarnessId);
     if (!adapter) {
       throw new DelegationControlError(
@@ -373,6 +466,7 @@ export class HarnessDelegationCoordinator {
         transportModelId,
         ephemeral: false,
         historyMode: "paginated",
+        ...(role ? roleThreadStartup(role) : {}),
       }),
     );
     let delegation: StoredDelegationRecordV1 | null = null;
@@ -430,7 +524,7 @@ export class HarnessDelegationCoordinator {
           ...(session.initialState.nativeRef ? {} : { restoredState: session.initialState }),
         });
         const beforeRevision = thread.stateObserver.revision;
-        await this.#startExternalTurn(thread, input.task, turnId);
+        await this.#startExternalTurn(thread, input.task, turnId, input.sourceHostId);
         if (!thread.record.nativeSessionRef) {
           const deadline = Date.now() + NATIVE_REF_TIMEOUT_MS;
           let revision = beforeRevision;
@@ -524,7 +618,7 @@ export class HarnessDelegationCoordinator {
       if (!input.steer) {
         throw new DelegationControlError("THREAD_BUSY", "Thread already has an active Turn");
       }
-      const turnId = await this.#steerExternalTurn(thread, input.message);
+      const turnId = await this.#steerExternalTurn(thread, input.message, input.sourceHostId);
       return this.#turnResult(thread.id, turnId, thread.harnessId);
     }
     // Queued follow-ups go first; only an explicit steer or interrupt goes ahead of them.
@@ -536,7 +630,7 @@ export class HarnessDelegationCoordinator {
     }
     const turnId = hostTurnIdSchema.parse(randomUUID());
     try {
-      await this.#startExternalTurn(thread, input.message, turnId);
+      await this.#startExternalTurn(thread, input.message, turnId, input.sourceHostId);
     } catch (error) {
       if (error instanceof DelegationControlError) throw error;
       throw new DelegationControlError(
@@ -775,15 +869,22 @@ export class HarnessDelegationCoordinator {
     if (!input.parentThreadId) return this.#listOfficial(input);
     const parent = hostThreadIdSchema.parse(input.parentThreadId);
     const delegations = await this.#repository.listDelegations(parent);
-    const records = await this.#repository.list();
-    const byId = new Map(records.map((record) => [record.hostThreadId, record] as const));
+    const records = await Promise.all(
+      delegations.map((delegation) => this.#repository.find(delegation.childHostThreadId)),
+    );
+    const byId = new Map(
+      records
+        .filter((record): record is NonNullable<typeof record> => record !== null)
+        .map((record) => [record.hostThreadId, record] as const),
+    );
+    const active = new Set(this.#activeOverlayThreadIds());
     const rows = delegations.map((delegation) => {
       const record = byId.get(delegation.childHostThreadId);
       return {
         threadId: delegation.childHostThreadId,
         harnessId: delegation.targetHarnessId as RoutedHarnessId,
         deepLink: `codex://threads/${delegation.childHostThreadId}`,
-        status: delegation.status,
+        status: active.has(delegation.childHostThreadId) ? "running" : delegation.status,
         ...(record
           ? {
               cwd: record.cwd,
@@ -829,13 +930,20 @@ export class HarnessDelegationCoordinator {
     };
   }
 
-  /** External and native Codex Threads that currently have an active Turn. */
+  /** External and native Codex Threads active on this Host connection. */
   activeThreadIds(): string[] {
-    const external = this.#externalRuntime
+    return [...this.#activeExternalThreadIds(), ...this.#activeOfficialParents()];
+  }
+
+  #activeExternalThreadIds(): string[] {
+    return this.#externalRuntime
       .values()
-      .filter((thread) => this.#externalThreadBusy(thread))
+      .filter((thread) => this.#externalThreadActive(thread))
       .map((thread) => thread.id);
-    return [...external, ...this.#activeOfficialParents()];
+  }
+
+  #activeOverlayThreadIds(): string[] {
+    return [...this.#activeExternalThreadIds(), ...this.#activeOfficialThreads()];
   }
 
   async #resolveParent(explicit?: string): Promise<string> {
@@ -855,7 +963,7 @@ export class HarnessDelegationCoordinator {
   }
 
   #resolveConfiguration(
-    { harnessId, cwd, thinkingOptionId }: DelegationStartInput & { cwd: string },
+    { harnessId, cwd, thinkingOptionId }: ResolvedStart & { cwd: string },
     model: HarnessModelRef | undefined,
     inspection?: Promise<HarnessInspectResult>,
   ) {
@@ -870,10 +978,15 @@ export class HarnessDelegationCoordinator {
 
   async #parentMetadata(
     parentThreadId: string,
+    targetHarnessId: RoutedHarnessId,
   ): Promise<ParentMetadata & { harnessId: RoutedHarnessId }> {
     // A synthetic origin (external client or remote peer) is no Thread; keep the native default.
     if (isSyntheticOrigin(parentThreadId)) {
       return { harnessId: "codex", title: originClientName(parentThreadId) ?? "remote-peer" };
+    }
+    if (targetHarnessId === "codex") {
+      const shared = await this.#sharedParentMetadata?.(parentThreadId);
+      if (shared) return shared;
     }
     const record = await this.#repository.find(parentThreadId);
     if (record)
@@ -881,21 +994,31 @@ export class HarnessDelegationCoordinator {
         harnessId: record.harnessId as RoutedHarnessId,
         cwd: record.cwd,
         title: record.title.trim() || record.preview || "",
+        ...(record.projectId ? { projectId: record.projectId } : {}),
       };
-    const metadata = await this.#officialThreadMetadata(parentThreadId).catch(() => ({}));
+    const metadata = await this.#officialThreadMetadata(parentThreadId).catch(() => null);
+    if (targetHarnessId === "codex" && metadata === null) {
+      throw new DelegationControlError(
+        "DELEGATION_FAILED",
+        "Unable to read the native parent Thread before delegation",
+      );
+    }
     return { harnessId: "codex", ...metadata };
   }
 
   async #existingResult(delegation: StoredDelegationRecordV1): Promise<DelegationStartResult> {
     const record = await this.#repository.find(delegation.childHostThreadId);
     const turnId = record?.turnMappings.at(-1)?.hostTurnId ?? "pending";
+    const status = this.#activeOverlayThreadIds().includes(delegation.childHostThreadId)
+      ? "running"
+      : delegation.status;
     return {
       ...this.#result(
         delegation.delegationId,
         delegation.childHostThreadId,
         turnId,
         delegation.targetHarnessId as RoutedHarnessId,
-        delegation.status,
+        status,
       ),
       ...(record ? { cwd: record.cwd, title: record.title } : {}),
       parentThreadId: delegation.parentHostThreadId,

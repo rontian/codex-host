@@ -22,6 +22,7 @@ import {
   validatePeerWorkspacePath,
   type PeerWorkspaceFsOps,
 } from "./peer-confined-fs.ts";
+import { formatAttachmentContentDisposition } from "./workspace-file-actions.ts";
 import { WorkspaceFileSearchCache } from "./workspace-file-search.ts";
 
 export { validatePeerWorkspacePath, type PeerWorkspaceFsOps } from "./peer-confined-fs.ts";
@@ -53,7 +54,10 @@ export interface PeerWorkspaceFilesDeps {
   searchCache?: WorkspaceFileSearchCache;
 }
 
-const defaultPeerSearchCache = new WorkspaceFileSearchCache();
+let defaultPeerSearchCache: WorkspaceFileSearchCache | undefined;
+function getDefaultPeerSearchCache(): WorkspaceFileSearchCache {
+  return (defaultPeerSearchCache ??= new WorkspaceFileSearchCache());
+}
 const MAX_RPC_BODY_BYTES = 1024 * 1024;
 const MAX_OFFICE_INPUT_BYTES = 50 * 1024 * 1024;
 const OFFICE_EXTENSIONS = new Set<string>(["doc", "docx", "xls", "xlsx", "ppt", "pptx"]);
@@ -67,14 +71,6 @@ const SAFE_DOWNLOAD_HEADERS = {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function encodeContentDisposition(fileName: string): string {
-  const encoded = encodeURIComponent(fileName).replace(
-    /[!'()*]/gu,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  return `attachment; filename="download"; filename*=UTF-8''${encoded}`;
 }
 
 function sendTypertJson(response: ServerResponse, body: unknown, status = 200): void {
@@ -603,7 +599,7 @@ async function handleDownload(
     const fileName = pathOps.basename(opened.file.realPath) || "download";
     response.writeHead(200, {
       "Content-Type": "application/octet-stream",
-      "Content-Disposition": encodeContentDisposition(fileName),
+      "Content-Disposition": formatAttachmentContentDisposition(fileName),
       "Content-Length": String(opened.file.size),
       ...SAFE_DOWNLOAD_HEADERS,
     });
@@ -701,7 +697,7 @@ async function handleSearch(
     return;
   }
 
-  const cache = deps.searchCache ?? defaultPeerSearchCache;
+  const cache = deps.searchCache ?? getDefaultPeerSearchCache();
   try {
     const items = await cache.list(validated.realRoot, query, signal);
     if (signal.aborted || response.destroyed) return;

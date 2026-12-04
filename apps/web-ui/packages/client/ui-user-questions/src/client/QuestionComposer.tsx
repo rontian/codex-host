@@ -11,6 +11,7 @@ import {
 import clsx from "clsx";
 import {
   Button,
+  hasCoarsePrimaryPointer,
   IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
   IconChevronLeftOutlineRegular,
@@ -239,6 +240,19 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
         },
       },
       footnotes: t("markdown.footnotes"),
+      mermaid: {
+        expand: t("markdown.mermaid.expand"),
+        close: t("markdown.mermaid.close"),
+        zoomIn: t("markdown.mermaid.zoomIn"),
+        zoomOut: t("markdown.mermaid.zoomOut"),
+        fit: t("markdown.mermaid.fit"),
+        download: t("markdown.mermaid.download"),
+        downloading: t("markdown.mermaid.downloading"),
+        downloadFailed: t("markdown.mermaid.downloadFailed"),
+        diagram: t("markdown.mermaid.diagram"),
+        source: t("markdown.mermaid.source"),
+        failed: t("markdown.mermaid.failed"),
+      },
     }),
     [t],
   );
@@ -528,7 +542,7 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
 
   // Shared by the inline custom field and the optionless one: a multi-select
   // draft retains checked labels, while a single-select custom answer replaces
-  // its selection. Enter continues the flow, Shift+Enter breaks a line.
+  // its selection. Plain Enter breaks a line on touch devices.
   const draftCustom = (event: ChangeEvent<HTMLTextAreaElement>): void => {
     const value = event.target.value;
     updateDraft((current) => ({
@@ -541,6 +555,7 @@ function QuestionFlow({ pending, t, useStore, useQuestionCard, actions }: Questi
 
   const continueFromCustom = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== "Enter" || event.shiftKey || isComposing(event)) return;
+    if (hasCoarsePrimaryPointer() && !event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
     continueFlow();
   };

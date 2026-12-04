@@ -25,7 +25,8 @@ import { RpcError } from "./transport.ts";
 import type { WebFileRef } from "./web-files.ts";
 import { inspectImage, WEB_IMAGE_LIMITS, type WebImageRef } from "./web-images.ts";
 
-export type PeerAttachmentEndpoint = Pick<PeerHostClient, "record" | "state" | "manifest">;
+export type PeerAttachmentEndpoint = Pick<PeerHostClient, "record" | "state" | "manifest"> &
+  Partial<Pick<PeerHostClient, "outboundFetchOptions">>;
 
 export type PeerUploadTarget = { threadId: string } | { scope: string };
 
@@ -236,6 +237,7 @@ export class RemotePeerAttachments {
         body: toReadableStream(chunks),
         duplex: "half",
         timeoutMs: this.uploadTimeoutMs,
+        ...activePeer.outboundFetchOptions?.(),
       },
     );
     const payload = await readPeerJson(
@@ -289,6 +291,7 @@ export class RemotePeerAttachments {
       method: "POST",
       body: validated.data,
       timeoutMs: this.requestTimeoutMs,
+      ...activePeer.outboundFetchOptions?.(),
     });
     const payload = await readPeerJson(
       response,
@@ -373,6 +376,7 @@ export class RemotePeerAttachments {
       response = await peerFetch(activePeer.record, `/api/peer/v1/file?${query.toString()}`, {
         method: "GET",
         timeoutMs: this.requestTimeoutMs,
+        ...activePeer.outboundFetchOptions?.(),
       });
     } catch (error) {
       if (error instanceof RpcError) {
@@ -487,6 +491,7 @@ export class RemotePeerAttachments {
         },
         signal: abort.signal,
         timeoutMs: this.requestTimeoutMs,
+        ...peer.outboundFetchOptions?.(),
       });
       const etag = peerImageETag(upstream.headers.get("etag"));
       if (upstream.status === 304 && etag && matchesImageETag(condition, etag)) {

@@ -88,6 +88,10 @@ async function dispatch(
       return manager.snapshot();
     case RPC.catalog:
       return manager.catalog(params(method, input));
+    case RPC.catalogIcon:
+      return manager.catalogIcon(params(method, input));
+    case RPC.catalogScreenshot:
+      return manager.catalogScreenshot(params(method, input));
     case RPC.install:
     case RPC.update: {
       const { source } = params(method, input);
@@ -117,6 +121,9 @@ async function dispatch(
       return manager.settingsSet(params(method, input));
     case RPC.backendInvoke:
       return { result: await manager.invoke(params(method, input)) };
+    case RPC.threadTree:
+      params(method, input);
+      return manager.threadTree();
   }
 }
 

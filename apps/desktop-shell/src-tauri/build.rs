@@ -5,6 +5,16 @@ fn main() {
             .file("src/macos_file_drop.m")
             .flag("-fobjc-arc")
             .compile("codexhost_file_drop");
+
+        println!("cargo:rerun-if-changed=src/macos_notifications.m");
+        cc::Build::new()
+            .file("src/macos_notifications.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("codexhost_macos_notifications");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
+        println!("cargo:rustc-link-lib=framework=CoreServices");
     }
     // Unbundled macOS debug runs (`npm start app`) need an embedded Info.plist
     // so WKWebView exposes `navigator.mediaDevices` for voice input.
@@ -42,6 +52,7 @@ fn main() {
                 "window_minimize",
                 "window_toggle_maximize",
                 "window_close",
+                "window_set_theme",
                 "window_chrome_state",
                 "window_visibility_get",
                 "window_zoom_get",
@@ -52,6 +63,11 @@ fn main() {
                 "notification_set_enabled",
                 "notification_send",
                 "notification_open_settings",
+                "download_start",
+                "download_cancel",
+                "download_reveal",
+                "codex_desktop_installed",
+                "open_codex_desktop",
                 "extension_window_drag",
                 "extension_window_hit_regions",
             ])),

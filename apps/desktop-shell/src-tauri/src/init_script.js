@@ -110,7 +110,8 @@ function __codexhostDesktopShellInit(config) {
 
   if (isEmbeddedPage) {
     window.__codexhostShell = Object.freeze({
-      chooseSurface: (surface) => invoke("choose_surface", { surface }),
+      chooseSurface: (surface, remember) =>
+        invoke("choose_surface", { surface, remember: Boolean(remember) }),
       retry: () => invoke("retry"),
       openConsole: () => invoke("open_console"),
       getState: () => invoke("get_state"),
@@ -246,6 +247,81 @@ function __codexhostDesktopShellInit(config) {
         await invoke("notification_open_settings");
       },
     });
+
+    window.__codexhostCodexDesktop = Object.freeze({
+      isInstalled: async () => Boolean(await invoke("codex_desktop_installed")),
+      open: async () => {
+        await invoke("open_codex_desktop");
+      },
+    });
+
+    const downloadListeners = new Set();
+    const pendingDownloadEvents = [];
+    const isTerminalDownloadPhase = (phase) =>
+      phase === "completed" || phase === "failed" || phase === "cancelled";
+
+    const dispatchDownloadEvent = (payload) => {
+      if (!payload || typeof payload !== "object" || typeof payload.id !== "string") return;
+      if (downloadListeners.size === 0) {
+        if (!isTerminalDownloadPhase(payload.phase)) {
+          const existingIdx = pendingDownloadEvents.findIndex(
+            (event) => event.id === payload.id && !isTerminalDownloadPhase(event.phase),
+          );
+          if (existingIdx !== -1) {
+            pendingDownloadEvents[existingIdx] = payload;
+            return;
+          }
+        }
+        pendingDownloadEvents.push(payload);
+        while (pendingDownloadEvents.length > 32) {
+          const evictIdx = pendingDownloadEvents.findIndex(
+            (event) => !isTerminalDownloadPhase(event.phase),
+          );
+          if (evictIdx !== -1) pendingDownloadEvents.splice(evictIdx, 1);
+          else pendingDownloadEvents.shift();
+        }
+        return;
+      }
+      for (const listener of [...downloadListeners]) {
+        try {
+          listener(payload);
+        } catch {}
+      }
+    };
+
+    window.__codexhostDispatchDownloadEvent = dispatchDownloadEvent;
+    window.__codexhostDownloads = Object.freeze({
+      start: async (params) => {
+        await invoke("download_start", {
+          id: String(params?.id ?? ""),
+          sessionId: String(params?.sessionId ?? ""),
+          path: String(params?.path ?? ""),
+          suggestedName:
+            typeof params?.suggestedName === "string" && params.suggestedName.length > 0
+              ? params.suggestedName
+              : null,
+        });
+      },
+      cancel: async (id) => Boolean(await invoke("download_cancel", { id: String(id ?? "") })),
+      reveal: async (id) => {
+        await invoke("download_reveal", { id: String(id ?? "") });
+      },
+      subscribe: (listener) => {
+        if (typeof listener !== "function") return () => {};
+        downloadListeners.add(listener);
+        if (pendingDownloadEvents.length > 0) {
+          const queued = pendingDownloadEvents.splice(0, pendingDownloadEvents.length);
+          for (const event of queued) {
+            try {
+              listener(event);
+            } catch {}
+          }
+        }
+        return () => {
+          downloadListeners.delete(listener);
+        };
+      },
+    });
   }
 
   if (isEmbeddedPage) {
@@ -296,6 +372,48 @@ function __codexhostDesktopShellInit(config) {
     if (document.body?.hasAttribute("data-ds-dark-theme")) return true;
     if (document.body && document.getElementById("root")) return false;
     return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false;
+  };
+
+  let lastSyncedWindowTheme = null;
+  let windowThemeObserver = null;
+
+  const resolveWindowThemeSource = (fallbackSystem = false) => {
+    const root = document.documentElement;
+    if (!root) return null;
+    const source = root.getAttribute("data-ds-theme-source");
+    if (source === "light" || source === "dark" || source === "system") return source;
+    const embedded = root.getAttribute("data-theme");
+    if (embedded === "light" || embedded === "dark") return embedded;
+    return fallbackSystem ? "system" : null;
+  };
+
+  const syncWindowTheme = (fallbackSystem = false) => {
+    const next = resolveWindowThemeSource(fallbackSystem);
+    if (!next || next === lastSyncedWindowTheme) return;
+    const request = invoke("window_set_theme", { theme: next });
+    if (!request) return;
+    lastSyncedWindowTheme = next;
+    request.catch?.(() => {
+      if (lastSyncedWindowTheme === next) lastSyncedWindowTheme = null;
+    });
+  };
+
+  const ensureWindowThemeObserver = () => {
+    const root = document.documentElement;
+    if (!root || windowThemeObserver) return;
+    windowThemeObserver = new MutationObserver(() => syncWindowTheme(isEmbeddedPage));
+    windowThemeObserver.observe(root, {
+      attributes: true,
+      attributeFilter: ["data-ds-theme-source", "data-theme"],
+    });
+    syncWindowTheme(false);
+    if (isEmbeddedPage) {
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", () => syncWindowTheme(true), { once: true });
+      } else {
+        syncWindowTheme(true);
+      }
+    }
   };
 
   applyZoomCssVar = (percent) => {
@@ -466,6 +584,7 @@ function __codexhostDesktopShellInit(config) {
     applyZoomCssVar(currentZoomState.percent);
     applyWindowHiddenAttr();
     ensureEmbeddedHiddenAnimationStyle();
+    ensureWindowThemeObserver();
     return true;
   };
 

@@ -7,8 +7,10 @@ import {
   THREAD_TREE_SNAPSHOT_METHOD,
   THREAD_TREE_UNWATCH_METHOD,
   THREAD_TREE_WATCH_METHOD,
+  threadTreeSnapshotSchema,
   threadTreeUnwatchParamsSchema,
   threadTreeWatchParamsSchema,
+  type ThreadTreeDelegation,
   type ThreadTreeSnapshot,
   type HostThreadId,
   type ThreadTreeStatus,
@@ -24,12 +26,43 @@ const COALESCE_MS = 250;
 const INITIAL_READ_LIMIT = 32;
 const INITIAL_READ_CONCURRENCY = 4;
 const INITIAL_REPLY_BUDGET_MS = 200;
+/** After a failed official request, reads wait this long, doubling with each failure. */
+const OFFICIAL_RETRY_BASE_MS = 5_000;
+const OFFICIAL_RETRY_MAX_MS = 300_000;
 
-export function limitTreeParents(parents: Readonly<Record<string, string>>) {
+export interface ThreadTreeHandoffEdgeInput {
+  readonly targetThreadId: string;
+  readonly handoff: {
+    readonly sourceThreadId: string;
+    readonly createdAtMs: number;
+  };
+}
+
+export function limitTreeEdges(
+  parents: Readonly<Record<string, string>>,
+  handoffs: readonly ThreadTreeHandoffEdgeInput[] = [],
+  delegations: Readonly<Record<string, ThreadTreeDelegation>> = {},
+) {
   const ids = new Set<string>();
   const edges: Array<[string, string]> = [];
+  const boundedDelegations: Array<[string, ThreadTreeDelegation]> = [];
+  const boundedHandoffs: Array<[string, { sourceThreadId: string; createdAtMs: number }]> = [];
   let truncated = false;
-  for (const [child, parent] of Object.entries(parents)) {
+  const parentEntries = Object.entries(parents);
+  const delegationTime = (id: string) =>
+    Object.hasOwn(delegations, id) ? delegations[id]?.createdAtMs : undefined;
+  if (
+    parentEntries.length > THREAD_TREE_MAX_NODES / 2 &&
+    Object.keys(delegations).length > 0 &&
+    new Set(parentEntries.flat()).size > THREAD_TREE_MAX_NODES
+  ) {
+    parentEntries.sort(
+      ([left], [right]) =>
+        (delegationTime(right) ?? -1) - (delegationTime(left) ?? -1) ||
+        (left < right ? -1 : left > right ? 1 : 0),
+    );
+  }
+  for (const [child, parent] of parentEntries) {
     const added = Number(!ids.has(child)) + Number(child !== parent && !ids.has(parent));
     if (ids.size + added > THREAD_TREE_MAX_NODES) {
       truncated = true;
@@ -38,8 +71,60 @@ export function limitTreeParents(parents: Readonly<Record<string, string>>) {
     ids.add(child);
     ids.add(parent);
     edges.push([child, parent]);
+    const createdAtMs = delegationTime(child);
+    if (createdAtMs !== undefined) {
+      boundedDelegations.push([child, { createdAtMs }]);
+    }
   }
-  return { ids, parents: Object.fromEntries(edges), truncated };
+  const sortedHandoffs = [...handoffs].sort(
+    (left, right) =>
+      right.handoff.createdAtMs - left.handoff.createdAtMs ||
+      String(left.targetThreadId).localeCompare(String(right.targetThreadId)),
+  );
+  const seenTargets = new Set<string>();
+  for (const entry of sortedHandoffs) {
+    const target = String(entry.targetThreadId);
+    const source = String(entry.handoff.sourceThreadId);
+    if (!target || !source || target === source || seenTargets.has(target)) continue;
+    const added = Number(!ids.has(target)) + Number(!ids.has(source));
+    if (ids.size + added > THREAD_TREE_MAX_NODES) {
+      truncated = true;
+      continue;
+    }
+    seenTargets.add(target);
+    ids.add(target);
+    ids.add(source);
+    boundedHandoffs.push([
+      target,
+      {
+        sourceThreadId: source,
+        createdAtMs: Math.max(0, Math.trunc(entry.handoff.createdAtMs)),
+      },
+    ]);
+  }
+  return {
+    ids,
+    parents: Object.fromEntries(edges),
+    delegations: Object.fromEntries(boundedDelegations),
+    handoffs: Object.fromEntries(boundedHandoffs),
+    truncated,
+  };
+}
+
+export function limitTreeParents(parents: Readonly<Record<string, string>>) {
+  const { ids, parents: boundedParents, truncated } = limitTreeEdges(parents);
+  return { ids, parents: boundedParents, truncated };
+}
+
+function normalizeTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value < 1e12 ? value * 1_000 : value);
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+  }
+  return undefined;
 }
 
 function officialStatus(status: unknown): ThreadTreeStatus {
@@ -56,6 +141,7 @@ type OfficialNode = {
   status?: ThreadTreeStatus;
   title?: string;
   archived?: boolean;
+  updatedAtMs?: number;
   turnId?: string;
 };
 
@@ -74,6 +160,12 @@ export class ThreadTreeWatch {
   #timer: NodeJS.Timeout | undefined;
   #readsInFlight = 0;
   #officialGeneration = 0;
+  #officialFailures = 0;
+  #officialRetryAt = 0;
+  /** Read batches still in flight, and the official reads that have updated a node so far. */
+  readonly #readBatches = new Set<Promise<void>>();
+  #officialUpdates = 0;
+  #lastOfficialUpdate: string | undefined;
   #last: string | undefined;
   #pushInFlight = false;
   #dirty = false;
@@ -81,8 +173,9 @@ export class ThreadTreeWatch {
   constructor(
     private readonly options: {
       codexHome: string;
-      tree: Pick<ThreadTree, "read">;
-      repository: Pick<ExternalThreadRepository, "listSummaries">;
+      tree: Pick<ThreadTree, "readWithDelegations">;
+      repository: Pick<ExternalThreadRepository, "listSummaries"> &
+        Partial<Pick<ExternalThreadRepository, "listThreadHandoffs">>;
       events: ClientChannelEvents;
       shared?: SharedThreadBridge | undefined;
       externalOnly?: boolean | undefined;
@@ -117,15 +210,20 @@ export class ThreadTreeWatch {
     if (official) {
       const before = this.#official.get(id) ?? {};
       if (method === "thread/status/changed") {
-        this.#official.set(id, { ...before, status: officialStatus(params.status) });
+        this.#official.set(id, {
+          ...before,
+          status: officialStatus(params.status),
+          updatedAtMs: Date.now(),
+        });
       } else if (method === "turn/started") {
         this.#official.set(id, {
           ...before,
           status: "running",
+          updatedAtMs: Date.now(),
           ...(typeof turn.id === "string" ? { turnId: turn.id } : {}),
         });
       } else if (method === "turn/completed" && (!before.turnId || before.turnId === turn.id)) {
-        const next: OfficialNode = { ...before, status: "idle" };
+        const next: OfficialNode = { ...before, status: "idle", updatedAtMs: Date.now() };
         delete next.turnId;
         this.#official.set(id, next);
         for (const [requestId, threadId] of this.#interactions)
@@ -170,10 +268,19 @@ export class ThreadTreeWatch {
   }
 
   resetOfficial(): void {
+    // The read cooldown stays: native Codex that crashes on start stops right after the failed
+    // request that set it. officialReady() ends it.
     this.#officialGeneration++;
     this.#official.clear();
     this.#read.clear();
     this.#interactions.clear();
+    this.changed();
+  }
+
+  /** Native Codex became ready: end the read cooldown, so official Threads are read at once. */
+  officialReady(): void {
+    this.#officialFailures = 0;
+    this.#officialRetryAt = 0;
     this.changed();
   }
 
@@ -239,6 +346,20 @@ export class ThreadTreeWatch {
     this.#stopEvents();
   }
 
+  /** On-demand read for Web extension clients without creating a long-lived desktop subscription. */
+  async readSnapshot(): Promise<ThreadTreeSnapshot> {
+    if (this.#closed) {
+      return {
+        revision: this.#revision,
+        parents: {},
+        handoffs: {},
+        nodes: {},
+        truncated: false,
+      };
+    }
+    return threadTreeSnapshotSchema.parse(await this.#snapshot(true, true));
+  }
+
   changed(): void {
     if (!this.#subscriptions.size || this.#timer) return;
     if (this.#pushInFlight) {
@@ -280,19 +401,51 @@ export class ThreadTreeWatch {
     );
   }
 
-  async #snapshot(initial: boolean) {
-    const [{ parents }, records] = await Promise.all([
-      this.options.tree.read(),
+  async #snapshot(initial: boolean, onDemand = false) {
+    const [{ parents, delegations }, records, storedHandoffs] = await Promise.all([
+      this.options.tree.readWithDelegations(),
       this.options.repository.listSummaries(),
+      this.options.repository.listThreadHandoffs?.() ?? Promise.resolve([]),
     ]);
-    const bounded = limitTreeParents(parents);
     const external = new Map(records.map((record) => [String(record.hostThreadId), record]));
-    if (!this.options.externalOnly) {
+    const isDeletedExternalEndpoint = (id: string, harnessId: string | undefined): boolean =>
+      harnessId !== undefined &&
+      harnessId !== "codex" &&
+      !external.has(id) &&
+      !this.options.shared?.knowsTreeOwner(id) &&
+      !(this.#owner && Object.hasOwn(this.#owner.nodes, id));
+    const handoffRecords: ThreadTreeHandoffEdgeInput[] = storedHandoffs.filter((entry) => {
+      const target = String(entry.targetThreadId);
+      const source = String(entry.handoff.sourceThreadId);
+      return (
+        !isDeletedExternalEndpoint(source, entry.handoff.sourceHarnessId) &&
+        !isDeletedExternalEndpoint(target, entry.handoff.targetHarnessId)
+      );
+    });
+    if (this.#owner?.handoffs) {
+      const seen = new Set(handoffRecords.map((entry) => String(entry.targetThreadId)));
+      for (const [target, info] of Object.entries(this.#owner.handoffs)) {
+        if (seen.has(target)) continue;
+        handoffRecords.push({
+          targetThreadId: target,
+          handoff: {
+            sourceThreadId: String(info.sourceThreadId),
+            createdAtMs: info.createdAtMs,
+          },
+        });
+      }
+    }
+    const bounded = limitTreeEdges(parents, handoffRecords, delegations);
+    // The externalOnly Host also answers on-demand reads for Web extensions, which need the
+    // titles and states of official Threads. After a failed request, reads wait out the cooldown.
+    if ((!this.options.externalOnly || onDemand) && Date.now() >= this.#officialRetryAt) {
       const candidates = [...bounded.ids].filter(
         (id) =>
           !external.has(id) && !this.options.shared?.knowsTreeOwner(id) && !this.#read.has(id),
       );
-      const reads = this.#readInitial(candidates);
+      const reads = this.#readInitial(candidates, onDemand);
+      this.#readBatches.add(reads);
+      void reads.finally(() => this.#readBatches.delete(reads)).catch(() => undefined);
       if (initial) {
         let timer: NodeJS.Timeout | undefined;
         try {
@@ -306,6 +459,16 @@ export class ThreadTreeWatch {
           clearTimeout(timer);
         }
       }
+    }
+    // An on-demand reply leaves out reads still in flight, its own or a Desktop watch's. Pushes to
+    // Desktop subscriptions do not reach Web, so tell Web to read again once those reads finish.
+    if (onDemand && this.#readBatches.size > 0) {
+      const updates = this.#officialUpdates;
+      void Promise.allSettled([...this.#readBatches]).then(() => {
+        const id = this.#lastOfficialUpdate;
+        if (this.#officialUpdates !== updates && id !== undefined && !this.#closed)
+          this.options.events.changed(id, "codexhost/thread/tree/changed");
+      });
     }
     const waiting = new Set(this.#interactions.values());
     const nodes = Object.fromEntries(
@@ -327,6 +490,8 @@ export class ThreadTreeWatch {
           : waiting.has(id) || this.options.waiting(id)
             ? "waiting"
             : (local ?? (record ? "idle" : (observed?.status ?? "unknown")));
+        const updatedAtMs =
+          normalizeTimestampMs(record?.updatedAt) ?? owner?.updatedAtMs ?? observed?.updatedAtMs;
         return [
           id,
           {
@@ -334,6 +499,7 @@ export class ThreadTreeWatch {
             ...(title ? { title } : {}),
             status,
             archived: record?.archived ?? (shared ? owner?.archived : observed?.archived) ?? false,
+            ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
           },
         ];
       }),
@@ -341,6 +507,8 @@ export class ThreadTreeWatch {
     return {
       revision: ++this.#revision,
       parents: bounded.parents,
+      ...(Object.keys(bounded.delegations).length ? { delegations: bounded.delegations } : {}),
+      handoffs: bounded.handoffs,
       nodes,
       truncated: bounded.truncated,
     };
@@ -367,15 +535,23 @@ export class ThreadTreeWatch {
     if (resolvedDirectory !== null && compare(resolvedDirectory) === target) return true;
   }
 
-  async #readInitial(ids: string[]): Promise<void> {
+  async #readInitial(ids: string[], allowEmptySubscriptions = false): Promise<void> {
     const generation = this.#officialGeneration;
     const batch = ids.slice(0, INITIAL_READ_LIMIT);
+    let failed = false;
     const count = Math.max(0, INITIAL_READ_CONCURRENCY - this.#readsInFlight);
     await Promise.all(
       Array.from({ length: Math.min(count, batch.length) }, async () => {
         this.#readsInFlight++;
         try {
-          while (this.#subscriptions.size && generation === this.#officialGeneration) {
+          while (
+            !this.#closed &&
+            (this.#subscriptions.size > 0 || allowEmptySubscriptions) &&
+            generation === this.#officialGeneration
+          ) {
+            // During a cooldown, set by this batch or another one, no new request goes out. A batch
+            // with a failed request sends nothing more, even once the cooldown has ended.
+            if (failed || Date.now() < this.#officialRetryAt) break;
             const id = batch.shift();
             if (!id) break;
             if (this.#read.has(id)) continue;
@@ -383,25 +559,51 @@ export class ThreadTreeWatch {
             const thread = await this.options.readOfficial(id).then(
               (reply) =>
                 object(reply.result) && object(reply.result.thread) ? reply.result.thread : null,
-              () => null,
+              () => {
+                // A failed request is retried by a later read; a reply without the Thread is not.
+                // A read from a retired generation leaves the current generation alone.
+                if (generation !== this.#officialGeneration) return null;
+                this.#read.delete(id);
+                // The request itself failed (native Codex unreachable or timed out): start a
+                // cooldown, which stops every batch from sending new requests until it ends.
+                if (!failed) {
+                  failed = true;
+                  this.#officialFailures += 1;
+                  this.#officialRetryAt =
+                    Date.now() +
+                    Math.min(
+                      OFFICIAL_RETRY_MAX_MS,
+                      OFFICIAL_RETRY_BASE_MS * 2 ** (this.#officialFailures - 1),
+                    );
+                }
+                return null;
+              },
             );
             if (thread?.id !== id) continue;
             const archived = await this.#officialArchived(thread);
             if (!this.#read.has(id) || this.#closed || generation !== this.#officialGeneration)
               continue;
+            // A read that lands during a cooldown keeps the backoff growing.
+            if (Date.now() >= this.#officialRetryAt) this.#officialFailures = 0;
             const before = this.#official.get(id);
+            const updatedAtMs =
+              normalizeTimestampMs(thread.updatedAt) ?? normalizeTimestampMs(thread.createdAt);
             this.#official.set(id, {
               ...(typeof thread.name === "string" ? { title: thread.name } : {}),
               ...(archived === undefined ? {} : { archived }),
+              ...(updatedAtMs === undefined ? {} : { updatedAtMs }),
               ...before,
               status: before?.status ?? officialStatus(thread.status),
             });
-            this.changed();
+            this.#officialUpdates += 1;
+            this.#lastOfficialUpdate = id;
+            if (this.#subscriptions.size > 0) this.changed();
           }
         } finally {
           this.#readsInFlight--;
           // A scan after reconnect may have found all read slots still occupied.
-          if (generation !== this.#officialGeneration) this.changed();
+          if (generation !== this.#officialGeneration && this.#subscriptions.size > 0)
+            this.changed();
         }
       }),
     );

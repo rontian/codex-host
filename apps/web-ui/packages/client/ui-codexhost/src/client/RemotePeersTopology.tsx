@@ -10,12 +10,15 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { resolveRemotePeerColor, type RemotePeerColor } from "@codexhost/shared-contracts";
 import {
-  resolveRemotePeerColor,
-  type RemotePeerColor,
-  type RemotePeerSummary,
-} from "@codexhost/shared-contracts";
+  detectFallbackHostPlatform,
+  hostPlatformLabel,
+  normalizeHostPlatform,
+  PlatformOsIcon,
+} from "./RemoteHostIcon.tsx";
 import type { RemotePeersTranslate as Translate } from "./RemotePeerPairing.tsx";
+import { isSshPeer, type RemotePeerSummaryWithSsh } from "./ssh-peer-contracts.ts";
 import css from "./RemotePeersPanel.module.css";
 
 const MAX_SHOWN_PEERS = 8;
@@ -49,7 +52,9 @@ interface NodeSpec {
   id: TopologyNodeId;
   label: string;
   isLocal: boolean;
+  isSsh: boolean;
   color?: RemotePeerColor;
+  platform?: string;
   connected: boolean;
 }
 
@@ -277,31 +282,14 @@ function chevronPath(tipX: number, tipY: number, dirX: number, dirY: number): st
   return `M ${(bx + nx * CHEVRON_SPREAD).toFixed(2)} ${(by + ny * CHEVRON_SPREAD).toFixed(2)} L ${tipX.toFixed(2)} ${tipY.toFixed(2)} L ${(bx - nx * CHEVRON_SPREAD).toFixed(2)} ${(by - ny * CHEVRON_SPREAD).toFixed(2)}`;
 }
 
-function LocalDeviceIcon(): ReactNode {
-  return (
-    <svg
-      width={13}
-      height={13}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.45"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="2" y="2.5" width="12" height="8" rx="1.6" />
-      <path d="M5.2 13.5h5.6M8 10.5v3" />
-    </svg>
-  );
-}
-
 export function RemotePeersTopology({
   peers,
+  localPlatform,
   recentEdgeKeys,
   t,
 }: {
-  peers: readonly RemotePeerSummary[];
+  peers: readonly RemotePeerSummaryWithSsh[];
+  localPlatform?: string;
   recentEdgeKeys?: ReadonlySet<string>;
   t: Translate;
 }): ReactNode {
@@ -328,23 +316,29 @@ export function RemotePeersTopology({
   const overflowCount = enabledPeers.length - shownPeers.length;
   const localLabel = t("remotePeers.pairing.localHost");
 
+  const resolvedLocalPlatform = localPlatform ?? detectFallbackHostPlatform();
+
   const nodeSpecs = useMemo<NodeSpec[]>(
     () => [
       {
         id: "local",
         label: localLabel,
         isLocal: true,
+        isSsh: false,
+        ...(resolvedLocalPlatform ? { platform: resolvedLocalPlatform } : {}),
         connected: true,
       },
       ...shownPeers.map((peer) => ({
         id: peer.peerId,
         label: peer.name,
         isLocal: false,
+        isSsh: isSshPeer(peer),
         color: resolveRemotePeerColor(peer.hostId, peer.color),
+        ...(peer.platform ? { platform: peer.platform } : {}),
         connected: peer.state === "connected",
       })),
     ],
-    [localLabel, shownPeers],
+    [localLabel, resolvedLocalPlatform, shownPeers],
   );
 
   const compact = stageWidth < 430;
@@ -579,6 +573,10 @@ export function RemotePeersTopology({
       return t("remotePeers.topology.summary.localOneWay", { name: node.label });
     }
 
+    if (node.isSsh) {
+      return t("remotePeers.topology.summary.sshOneWay", { name: node.label });
+    }
+
     return t("remotePeers.topology.summary.oneWay", { name: node.label });
   }, [activeNodeId, directedEdges, nodeSpecById, nodeSpecs, t]);
 
@@ -772,6 +770,11 @@ export function RemotePeersTopology({
             const isDragging = draggingId === spec.id;
             const isDimmed = connectedToActive !== null && !connectedToActive.has(spec.id);
 
+            const osKind = normalizeHostPlatform(spec.platform);
+            const osLabel = hostPlatformLabel(spec.platform);
+            const nodeTitle = osLabel ? `${spec.label} · ${osLabel}` : spec.label;
+            const hasLeadingOsIcon = spec.isLocal || osKind !== "unknown";
+
             return (
               <div
                 key={spec.id}
@@ -783,15 +786,16 @@ export function RemotePeersTopology({
                 style={{ left: `${box.cx.toFixed(1)}px`, top: `${box.cy.toFixed(1)}px` }}
                 data-node-id={spec.id}
                 data-local={spec.isLocal}
+                data-has-os-icon={hasLeadingOsIcon}
                 data-connected={spec.connected}
                 data-active={isActive}
                 data-dragging={isDragging}
                 data-dimmed={isDimmed}
                 role="button"
                 tabIndex={0}
-                aria-label={spec.label}
+                aria-label={nodeTitle}
                 aria-pressed={pinnedId === spec.id}
-                title={spec.label}
+                title={nodeTitle}
                 onPointerDown={(event) => handlePointerDown(spec.id, event)}
                 onPointerEnter={() => {
                   if (draggingId === null) setHoveredId(spec.id);
@@ -814,10 +818,21 @@ export function RemotePeersTopology({
                 }}
               >
                 {spec.isLocal ? (
-                  <span className={css.topologyLocalIcon}>
-                    <LocalDeviceIcon />
+                  <span className={css.topologyLocalIcon} data-os={osKind} aria-hidden="true">
+                    <PlatformOsIcon platform={spec.platform} size={osKind === "win32" ? 12 : 13} />
                   </span>
                 ) : (
+                  osKind !== "unknown" && (
+                    <span className={css.topologyOsIcon} data-os={osKind} aria-hidden="true">
+                      <PlatformOsIcon
+                        platform={spec.platform}
+                        size={osKind === "win32" ? 12 : 13}
+                      />
+                    </span>
+                  )
+                )}
+                <span className={css.topologyPillLabel}>{spec.label}</span>
+                {!spec.isLocal && (
                   <span
                     className={css.topologyDotRing}
                     data-color={spec.color}
@@ -827,7 +842,6 @@ export function RemotePeersTopology({
                     <span className={css.topologyDotCore} />
                   </span>
                 )}
-                <span className={css.topologyPillLabel}>{spec.label}</span>
               </div>
             );
           })}

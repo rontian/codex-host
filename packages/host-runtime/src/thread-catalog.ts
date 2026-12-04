@@ -38,7 +38,7 @@ const SCOPED_PAGE_SIZE = 100;
 const SCOPED_MAX_PAGES = 10;
 
 /** Whether `cwd` is `folder` or lies below it. */
-function withinFolder(folder: string, cwd: string): boolean {
+export function withinFolder(folder: string, cwd: string): boolean {
   const relative = path.relative(path.resolve(folder), path.resolve(cwd));
   return (
     relative === "" ||
@@ -105,7 +105,7 @@ function listQuery(archived: boolean): DecodedThreadListRequest {
     params: {
       archived,
       limit: OFFICIAL_PAGE_SIZE,
-      sortKey: "updated_at",
+      sortKey: "recency_at",
       sortDirection: "desc",
     },
   });
@@ -195,7 +195,7 @@ export async function readThreadCatalog(
       }
       officialCursor[branch] = next;
       return data.map((thread) => ({
-        entry: officialThreadListEntry(thread, "updated_at"),
+        entry: officialThreadListEntry(thread, "recency_at"),
         ownership: { threadId: rowId(thread), owner: "codex" as const },
         archived: query.archived,
       }));
@@ -211,7 +211,7 @@ export async function readThreadCatalog(
           measure(query.archived ? "sharedArchived" : "shared", async (count) => {
             if (!input.sharedThreads) return [];
             count();
-            return input.sharedThreads.list(query.params);
+            return input.sharedThreads.list(query.params, { requireComplete: true });
           }),
         ),
       ),

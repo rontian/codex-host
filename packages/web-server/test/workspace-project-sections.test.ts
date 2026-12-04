@@ -95,6 +95,55 @@ it("keeps a local project move across refresh and reconnect until its official m
   assert.deepEqual(next.at(-1)?.[2]?.workspaceIds, [one, two]);
 });
 
+it("keeps project overrides and session reorders independent of the official project baseline", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "project-section-session-reorder-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { refresh, follow, move, workspaces } = setup(root);
+  const official = { a: ["one"], b: ["two"], c: [] };
+  const initial = sections.map((section) =>
+    section.id === "b" ? { ...section, threadIds: ["b-thread", "extra-thread"] } : section,
+  );
+  refresh(official, initial);
+  const frames = await follow();
+  assert.equal((await move({ workspaceId: one, sectionId: "b" })).ok, true);
+  assert.deepEqual(frames.at(-1), [
+    initial[0],
+    { ...initial[1], workspaceIds: [two, one] },
+    initial[2],
+  ]);
+
+  const reordered = initial.map((section) =>
+    section.id === "b" ? { ...section, threadIds: ["extra-thread", "b-thread"] } : section,
+  );
+  assert.equal(workspaces.applyThreadSectionMove(reordered, undefined, "extra-thread"), true);
+  assert.deepEqual(frames.at(-1), [
+    reordered[0],
+    { ...reordered[1], workspaceIds: [two, one] },
+    reordered[2],
+  ]);
+
+  assert.equal((await move({ workspaceId: two, sectionId: "a" })).ok, true);
+  const bothMoved = [
+    { ...reordered[0], workspaceIds: [two] },
+    { ...reordered[1], workspaceIds: [one] },
+    reordered[2],
+  ];
+  assert.deepEqual(frames.at(-1), bothMoved);
+  refresh(official, reordered);
+  assert.equal(frames.length, 4);
+  assert.deepEqual((await follow())[0], bothMoved);
+
+  refresh({ a: [], b: ["two"], c: ["one"] }, reordered);
+  const changedBaseline = [
+    { ...reordered[0], workspaceIds: [two] },
+    reordered[1],
+    { ...reordered[2], workspaceIds: [one] },
+  ];
+  assert.equal(frames.length, 5);
+  assert.deepEqual(frames.at(-1), changedBaseline);
+  assert.deepEqual((await follow())[0], changedBaseline);
+});
+
 it("rejects missing destinations and non-native workspaces, and never publishes an unsuccessful write", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "project-section-errors-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -149,27 +198,24 @@ it("keeps the last confirmed project section through partial Desktop reads", asy
   assert.equal(ownerOf(two), undefined);
 });
 
-it("rejects a first move until the project's official source is known", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "project-section-unknown-"));
+it("allows moving a project into sections absent from Desktop renderer metadata", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "project-section-web-created-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const { refresh, follow, move } = setup(root);
-  refresh({ b: [], c: [] });
-  const frames = await follow();
-  for (const sectionId of ["b", null]) {
-    const result = await move({ workspaceId: one, sectionId });
-    assert.equal(result.ok, false);
-    if (!result.ok) assert.match(result.error.message, /refresh/i);
-  }
-  assert.equal(frames.length, 1);
-  refresh({ a: ["one"], b: [], c: [] });
-  assert.deepEqual(frames.at(-1)?.[0]?.workspaceIds, [one]);
-  assert.equal((await move({ workspaceId: one, sectionId: "b" })).ok, true);
-  refresh({ b: [], c: [] });
-  assert.equal((await move({ workspaceId: two, sectionId: "b" })).ok, true);
-  assert.deepEqual(frames.at(-1)?.[1]?.workspaceIds, [one, two]);
+  const first = setup(root);
+  // Sections created in CodexHost Web or Web-only setups have no Desktop renderer atom rows.
+  first.refresh({});
+  const frames = await first.follow();
+  assert.deepEqual(await first.move({ workspaceId: one, sectionId: "b" }), {
+    ok: true,
+    value: { sectionId: "b" },
+  });
+  assert.deepEqual(frames.at(-1)?.[1]?.workspaceIds, [one]);
   const restarted = setup(root);
-  restarted.refresh({ b: [], c: [] });
-  assert.equal((await restarted.move({ workspaceId: two, sectionId: "c" })).ok, true);
+  restarted.refresh({});
+  const next = await restarted.follow();
+  assert.deepEqual(next[0]?.[1]?.workspaceIds, [one]);
+  // If Desktop later places the project in an official section, CodexHost yields to Desktop.
   restarted.refresh({ a: ["one"], b: [], c: [] });
-  assert.deepEqual((await restarted.follow())[0]?.[2]?.workspaceIds, [two]);
+  assert.deepEqual(next.at(-1)?.[0]?.workspaceIds, [one]);
+  assert.equal(next.at(-1)?.[1]?.workspaceIds, undefined);
 });

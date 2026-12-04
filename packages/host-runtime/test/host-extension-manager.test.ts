@@ -8,6 +8,7 @@ import { HostClientChannel } from "@codexhost/desktop-control";
 import {
   DEFAULT_HOST_EXTENSION_STATS_URL,
   installHostExtension,
+  readSeededDefaultHostExtensions,
   updateHostExtensionConfiguration,
 } from "@codexhost/harness-plugin-files";
 import { MappingStore } from "@codexhost/mapping-store";
@@ -24,7 +25,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeZip } from "../../../tests/fixtures/desktop-extension-zip.js";
 import { AppServerHost } from "../src/app-server-host.js";
 import { startClientChannelServer } from "../src/client-channel-server.js";
-import { HostExtensionManager } from "../src/host-extension-manager.js";
+import {
+  DEFAULT_DESKTOP_CATALOG_EXTENSIONS,
+  HostExtensionManager,
+} from "../src/host-extension-manager.js";
 import { handleHostExtensionRequest } from "../src/host-extension-requests.js";
 import { JsonLineCollector, writeRequest } from "./app-server-host-fixture.js";
 
@@ -277,10 +281,10 @@ it("starts once before any clients connect and shares the process and settings a
   reaped(pid);
 });
 
-it("installs and enables web-, desktop-, and page-only plugins without spawning a child", async () => {
+it("installs and auto-enables web-, desktop-, and page-only plugins without spawning a child", async () => {
   const { host } = startHost();
   const web = await connectWeb(host);
-  for (const [expectedRevision, target] of (["web", "desktop", "page"] as const).entries()) {
+  for (const target of ["web", "desktop", "page"] as const) {
     const entry = target === "desktop" ? "index.js" : "index.mjs";
     const plugin = await source(
       target,
@@ -288,7 +292,6 @@ it("installs and enables web-, desktop-, and page-only plugins without spawning 
       { [entry]: "throw new Error('Do not run frontend in the Host')" },
     );
     await web.request(RPC.install, { source: plugin });
-    await web.request(RPC.enable, { id: target, expectedRevision });
     await expect(readFile(path.join(location(target), "life.txt"))).rejects.toMatchObject({
       code: "ENOENT",
     });
@@ -301,7 +304,7 @@ it("installs and enables web-, desktop-, and page-only plugins without spawning 
     })),
   });
   expect(await web.request(RPC.snapshot, {})).toMatchObject({
-    revision: 6,
+    revision: 3,
     extensions: ["desktop", "page", "web"].map((id) => ({ id, settingsRevision: 0 })),
   });
 });
@@ -314,7 +317,6 @@ it("reaps old generations on update, rollback, disable, recover and uninstall", 
       await web.request(RPC.install, { source: await backendSource("1") }),
     );
   const first = await install();
-  await web.request(RPC.enable, { id: "sample", expectedRevision: 0 });
   const probe = async (activationId: string, version: string) => {
     const reply = await web.request<{ result: { pid: number; version: string } }>(
       RPC.backendInvoke,
@@ -399,8 +401,11 @@ it("rejects all unified RPCs on SSH-managed Hosts and restricts asset reads to v
   const asset = (path: string, expected = activationId) =>
     web.request(RPC.asset, { id, activationId: expected, digest, path });
   expect(await asset("icon.png")).toMatchObject({ mimeType: "image/png", digest });
+  expect(await asset("page.mjs")).toMatchObject({ mimeType: "text/javascript", digest });
+  await web.request(RPC.disable, { id, expectedRevision: 1 });
+  expect(await asset("icon.png")).toMatchObject({ mimeType: "image/png", digest });
   await expect(asset("page.mjs")).rejects.toMatchObject({ code: -32000 });
-  await web.request(RPC.enable, { id, expectedRevision: 0 });
+  await web.request(RPC.enable, { id, expectedRevision: 2 });
   expect(await asset("page.mjs")).toMatchObject({ mimeType: "text/javascript", digest });
   await expect(asset("worker.mjs")).rejects.toMatchObject({ code: -32000 });
   await expect(asset("../worker.mjs")).rejects.toMatchObject({ code: -32602 });
@@ -615,14 +620,22 @@ it("downloads extensions concurrently without blocking other operations, logs ca
   });
   await slowStarted.promise;
 
-  // fast-ext installs and enables immediately while slow-ext is still downloading.
+  // fast-ext installs and auto-enables immediately while slow-ext is still downloading.
   const fastReply = await handleHostExtensionRequest(manager, RPC.install, {
     source: { type: "catalog", id: "fast-ext" },
   });
   expect(fastReply).toMatchObject({ result: { id: "fast-ext", replaced: false } });
+  expect((await manager.list()).configuration.enabled).toEqual(["fast-ext"]);
+  const disabledReply = await handleHostExtensionRequest(manager, RPC.disable, {
+    id: "fast-ext",
+    expectedRevision: 1,
+  });
+  expect(disabledReply).toMatchObject({
+    result: { state: "saved", configuration: { enabled: [] } },
+  });
   const enabledReply = await handleHostExtensionRequest(manager, RPC.enable, {
     id: "fast-ext",
-    expectedRevision: 0,
+    expectedRevision: 2,
   });
   expect(enabledReply).toMatchObject({
     result: { state: "saved", configuration: { enabled: ["fast-ext"] } },
@@ -721,4 +734,552 @@ it("downloads extensions concurrently without blocking other operations, logs ca
   });
   const entriesAfterClose = await readdir(path.join(dataDir, "host-extensions"));
   expect(entriesAfterClose.filter((name) => name.startsWith(".staging-"))).toEqual([]);
+});
+
+function buildSidebarThreadTreeArchive(version = "0.1.5") {
+  return makeZip([
+    {
+      name: "pkg/manifest.json",
+      data: JSON.stringify({
+        manifestVersion: 2,
+        id: "sidebar-thread-tree",
+        version,
+        name: { en: "Sidebar Thread Tree", "zh-CN": "侧栏委派树" },
+        description: { en: "Delegation tree", "zh-CN": "委派树" },
+        desktop: { apiVersion: 1, script: "desktop.js" },
+        slots: ["sidebar.thread-layout"],
+      }),
+    },
+    { name: "pkg/desktop.js", data: "define({ activate() {} });" },
+  ]);
+}
+
+function pinnedSidebarSeeds(zip: Buffer, version = "0.1.5") {
+  const downloadUrl = `https://github.com/sduhantao-maker/codexhost-sidebar-thread-tree/releases/download/v${version}/sidebar-thread-tree.zip`;
+  return [
+    {
+      id: "sidebar-thread-tree",
+      version,
+      sha256: createHash("sha256").update(zip).digest("hex"),
+      downloadUrl,
+    },
+  ] as const;
+}
+
+function stubPinnedSidebarDownload(
+  zip: Buffer,
+  options: {
+    version?: string;
+    onDownload?: (signal: AbortSignal | null | undefined) => Promise<Response>;
+    failNetwork?: () => boolean;
+    onFetch?: (href: string) => void;
+  } = {},
+) {
+  const version = options.version ?? "0.1.5";
+  const downloadUrl = `https://github.com/sduhantao-maker/codexhost-sidebar-thread-tree/releases/download/v${version}/sidebar-thread-tree.zip`;
+  vi.stubEnv("CODEXHOST_DESKTOP_EXTENSIONS_STATS_URL", "off");
+  vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+    const href = String(input);
+    options.onFetch?.(href);
+    if (options.failNetwork?.()) throw new TypeError("network offline");
+    if (href === downloadUrl) {
+      if (options.onDownload) return options.onDownload(init?.signal);
+      return new Response(Uint8Array.from(zip));
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  });
+}
+
+it("seeds pinned default Desktop extension once and respects subsequent disable, recover, and uninstall", async () => {
+  expect(DEFAULT_DESKTOP_CATALOG_EXTENSIONS).toEqual([
+    {
+      id: "sidebar-thread-tree-lite",
+      version: "0.1.0",
+      sha256: "f031896b48dc1f67971df426a5ae9a3f68d9ce42b590b4710351b53e347da97e",
+      downloadUrl:
+        "https://github.com/BytePioneer-AI/codexhost-ext-sidebar-thread-tree-lite/releases/download/v0.1.0/sidebar-thread-tree-lite.zip",
+    },
+  ]);
+  const zip = buildSidebarThreadTreeArchive();
+  const seeds = pinnedSidebarSeeds(zip);
+  const fetches: string[] = [];
+  stubPinnedSidebarDownload(zip, { onFetch: (href) => fetches.push(href) });
+
+  const changes: number[] = [];
+  const firstManager = new HostExtensionManager(dataDir, (revision) => changes.push(revision));
+  cleanup.push(() => firstManager.close());
+
+  // Concurrent calls within the same process share one seeding run.
+  await Promise.all([
+    firstManager.seedDefaultDesktopExtensions(seeds),
+    firstManager.seedDefaultDesktopExtensions(seeds),
+  ]);
+
+  expect(fetches).toEqual([seeds[0].downloadUrl]);
+  expect(changes).toEqual([1]);
+  expect(await firstManager.list()).toMatchObject({
+    configuration: { enabled: ["sidebar-thread-tree"] },
+    extensions: [
+      {
+        id: "sidebar-thread-tree",
+        state: "valid",
+        enabled: true,
+        source: { type: "catalog", id: "sidebar-thread-tree" },
+      },
+    ],
+  });
+  expect(
+    JSON.parse(await readFile(path.join(dataDir, "host-extensions", "enabled.json"), "utf8")),
+  ).toMatchObject({ enabled: ["sidebar-thread-tree"] });
+  expect(
+    JSON.parse(
+      await readFile(path.join(dataDir, "host-extensions", ".default-extensions.json"), "utf8"),
+    ),
+  ).toEqual({ version: 1, seeded: ["sidebar-thread-tree"] });
+
+  // User disables the extension -> a fresh manager on restart must not re-enable or re-fetch.
+  const disabled = await firstManager.select({
+    action: "disable",
+    id: "sidebar-thread-tree",
+    expectedRevision: 1,
+  });
+  expect(disabled).toMatchObject({ state: "saved", configuration: { enabled: [] } });
+  await firstManager.close();
+
+  const fetchesBeforeDisableRestart = fetches.length;
+  const afterDisable = new HostExtensionManager(dataDir, () => undefined);
+  cleanup.push(() => afterDisable.close());
+  await afterDisable.seedDefaultDesktopExtensions(seeds);
+  expect(fetches).toHaveLength(fetchesBeforeDisableRestart);
+  expect((await afterDisable.list()).configuration.enabled).toEqual([]);
+
+  // Re-enable then recover (disableAll) -> a fresh manager on restart must not re-enable.
+  await afterDisable.select({
+    action: "enable",
+    id: "sidebar-thread-tree",
+    expectedRevision: 2,
+  });
+  await afterDisable.select({ action: "disableAll" });
+  await afterDisable.close();
+
+  const afterRecover = new HostExtensionManager(dataDir, () => undefined);
+  cleanup.push(() => afterRecover.close());
+  await afterRecover.seedDefaultDesktopExtensions(seeds);
+  expect(fetches).toHaveLength(fetchesBeforeDisableRestart);
+  expect((await afterRecover.list()).configuration.enabled).toEqual([]);
+
+  // User uninstalls the extension -> a fresh manager on restart must not reinstall.
+  expect(await afterRecover.uninstall({ id: "sidebar-thread-tree" })).toEqual({
+    id: "sidebar-thread-tree",
+    removed: true,
+  });
+  await afterRecover.close();
+
+  const afterUninstall = new HostExtensionManager(dataDir, () => undefined);
+  cleanup.push(() => afterUninstall.close());
+  await afterUninstall.seedDefaultDesktopExtensions(seeds);
+  expect(fetches).toHaveLength(fetchesBeforeDisableRestart);
+  expect((await afterUninstall.list()).extensions).toEqual([]);
+});
+
+it("rejects a pinned default Desktop extension whose archive SHA-256 does not match", async () => {
+  const zip = buildSidebarThreadTreeArchive("0.1.5");
+  const badSeeds = [
+    {
+      ...pinnedSidebarSeeds(zip)[0],
+      sha256: "0".repeat(64),
+    },
+  ] as const;
+  stubPinnedSidebarDownload(zip);
+  const diagnostics: string[] = [];
+  const manager = new HostExtensionManager(
+    dataDir,
+    () => undefined,
+    (message) => diagnostics.push(message),
+  );
+  cleanup.push(() => manager.close());
+  await manager.seedDefaultDesktopExtensions(badSeeds);
+
+  expect(diagnostics).toContainEqual(expect.stringContaining("SHA-256 mismatch"));
+  expect(await readSeededDefaultHostExtensions(dataDir)).toEqual([]);
+  expect((await manager.list()).extensions).toEqual([]);
+});
+
+it("marks pre-existing local installs as seeded without overwriting or force-enabling them", async () => {
+  const existing = await installHostExtension({
+    dataDir,
+    source: await source(
+      "sidebar-thread-tree-lite",
+      {
+        version: "0.0.1-local",
+        desktop: { apiVersion: 1, script: "desktop.js" },
+        slots: ["sidebar.thread-layout"],
+      },
+      { "desktop.js": "define({ activate() { /* user local */ } });" },
+    ),
+  });
+  const fetchSpy = vi.fn(() => {
+    throw new Error("must not fetch when already installed");
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+
+  const manager = new HostExtensionManager(dataDir, () => undefined);
+  cleanup.push(() => manager.close());
+  await manager.seedDefaultDesktopExtensions();
+
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(await readSeededDefaultHostExtensions(dataDir)).toEqual(["sidebar-thread-tree-lite"]);
+  expect(await manager.list()).toMatchObject({
+    configuration: { enabled: [] },
+    extensions: [
+      {
+        id: "sidebar-thread-tree-lite",
+        state: "valid",
+        enabled: false,
+        digest: existing.digest,
+        manifest: { version: "0.0.1-local" },
+      },
+    ],
+  });
+});
+
+it("leaves default Desktop extension disabled and seeded when an enabled Desktop extension owns the same slot", async () => {
+  await installHostExtension({
+    dataDir,
+    source: await source(
+      "custom-sidebar-layout",
+      {
+        desktop: { apiVersion: 1, script: "desktop.js" },
+        slots: ["sidebar.thread-layout"],
+      },
+      { "desktop.js": "define({ activate() {} });" },
+    ),
+  });
+  await updateHostExtensionConfiguration(dataDir, {
+    action: "enable",
+    id: "custom-sidebar-layout",
+  });
+
+  const zip = buildSidebarThreadTreeArchive();
+  const seeds = pinnedSidebarSeeds(zip);
+  stubPinnedSidebarDownload(zip);
+  const diagnostics: string[] = [];
+  const manager = new HostExtensionManager(
+    dataDir,
+    () => undefined,
+    (message) => diagnostics.push(message),
+  );
+  cleanup.push(() => manager.close());
+
+  await manager.seedDefaultDesktopExtensions(seeds);
+
+  expect(await readSeededDefaultHostExtensions(dataDir)).toEqual(["sidebar-thread-tree"]);
+  expect(diagnostics).toContainEqual(
+    expect.stringContaining("slot conflict with custom-sidebar-layout"),
+  );
+  const listed = await manager.list();
+  expect(listed.configuration.enabled).toEqual(["custom-sidebar-layout"]);
+  expect(listed.extensions).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: "custom-sidebar-layout",
+        enabled: true,
+      }),
+      expect.objectContaining({
+        id: "sidebar-thread-tree",
+        enabled: false,
+      }),
+    ]),
+  );
+  expect(
+    listed.extensions.filter((entry) => entry.state === "valid" && entry.desktopConflictWith),
+  ).toEqual([]);
+});
+
+it("retries on restart after a network failure without marking seeded, aborts cleanly on close, and honors opt-out env", async () => {
+  const zip = buildSidebarThreadTreeArchive();
+  const seeds = pinnedSidebarSeeds(zip);
+
+  // Opt-out via CODEXHOST_DISABLE_DEFAULT_EXTENSIONS=1 skips completely.
+  const optOutFetch = vi.fn(() => {
+    throw new Error("must not fetch when disabled");
+  });
+  vi.stubEnv("CODEXHOST_DISABLE_DEFAULT_EXTENSIONS", "1");
+  vi.stubGlobal("fetch", optOutFetch);
+  const disabledManager = new HostExtensionManager(dataDir, () => undefined);
+  cleanup.push(() => disabledManager.close());
+  await disabledManager.seedDefaultDesktopExtensions(seeds);
+  expect(optOutFetch).not.toHaveBeenCalled();
+  expect(await readSeededDefaultHostExtensions(dataDir)).toEqual([]);
+  await disabledManager.close();
+  vi.stubEnv("CODEXHOST_DISABLE_DEFAULT_EXTENSIONS", undefined);
+
+  // Network failure records a non-fatal diagnostic and does NOT mark seeded.
+  let offline = true;
+  stubPinnedSidebarDownload(zip, { failNetwork: () => offline });
+  const offlineDiagnostics: string[] = [];
+  const offlineManager = new HostExtensionManager(
+    dataDir,
+    () => undefined,
+    (message) => offlineDiagnostics.push(message),
+  );
+  cleanup.push(() => offlineManager.close());
+  await expect(offlineManager.seedDefaultDesktopExtensions(seeds)).resolves.toBeUndefined();
+  expect(offlineDiagnostics).toContainEqual(
+    expect.stringContaining("Default Desktop extension sidebar-thread-tree could not be installed"),
+  );
+  expect(await readSeededDefaultHostExtensions(dataDir)).toEqual([]);
+  await offlineManager.close();
+
+  // In-flight download aborts cleanly when close() is called, leaving no marker or staging dir.
+  offline = false;
+  const downloadStarted = Promise.withResolvers<undefined>();
+  let aborted = false;
+  stubPinnedSidebarDownload(zip, {
+    onDownload: (signal) =>
+      new Promise<Response>((_resolve, reject) => {
+        downloadStarted.resolve(undefined);
+        signal?.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            reject(signal.reason ?? new Error("aborted"));
+          },
+          { once: true },
+        );
+      }),
+  });
+  const closingManager = new HostExtensionManager(dataDir, () => undefined);
+  const seedPromise = closingManager.seedDefaultDesktopExtensions(seeds);
+  await downloadStarted.promise;
+  await closingManager.close();
+  await expect(seedPromise).resolves.toBeUndefined();
+  expect(aborted).toBe(true);
+  expect(await readSeededDefaultHostExtensions(dataDir)).toEqual([]);
+
+  // Next manager after network recovers installs and enables cleanly.
+  stubPinnedSidebarDownload(zip);
+  const recoveredChanges: number[] = [];
+  const recoveredManager = new HostExtensionManager(dataDir, (revision) =>
+    recoveredChanges.push(revision),
+  );
+  cleanup.push(() => recoveredManager.close());
+  await recoveredManager.seedDefaultDesktopExtensions(seeds);
+  expect(recoveredChanges).toEqual([1]);
+  expect(await readSeededDefaultHostExtensions(dataDir)).toEqual(["sidebar-thread-tree"]);
+  expect((await recoveredManager.list()).configuration.enabled).toEqual(["sidebar-thread-tree"]);
+});
+
+it("auto-enables on first install, falls back to disabled on Desktop slot conflict or broken backend, and preserves disabled state on overwrite reinstall and update", async () => {
+  const diagnostics: string[] = [];
+  const changes: number[] = [];
+  const manager = new HostExtensionManager(
+    dataDir,
+    (revision) => changes.push(revision),
+    (message) => diagnostics.push(message),
+  );
+  cleanup.push(() => manager.close());
+
+  // 1) First install (no conflict): auto-enables and starts backend.
+  const first = await manager.install({ source: await backendSource("1") });
+  expect(first.replaced).toBe(false);
+  expect(await manager.list()).toMatchObject({
+    configuration: { enabled: ["sample"] },
+    extensions: [
+      expect.objectContaining({
+        id: "sample",
+        state: "valid",
+        enabled: true,
+        backendState: "running",
+      }),
+    ],
+  });
+  expect(await manager.snapshot()).toMatchObject({
+    extensions: [expect.objectContaining({ id: "sample", activationId: first.activationId })],
+  });
+  const pid1 = (
+    (await manager.invoke({
+      id: "sample",
+      activationId: first.activationId,
+      method: "probe",
+    })) as { pid: number }
+  ).pid;
+
+  // 2) First install hitting Desktop slot conflict: installed but disabled, without preempting existing extension.
+  const conflictingSource = await source(
+    "slot-rival",
+    {
+      desktop: { apiVersion: 1, script: "desktop.js" },
+      slots: ["sidebar.thread-badge"],
+    },
+    { "desktop.js": "define({ activate() {} });" },
+  );
+  const rival = await manager.install({ source: conflictingSource });
+  expect(rival.replaced).toBe(false);
+  expect(diagnostics).toContainEqual(
+    expect.stringContaining(
+      "slot-rival was installed without enabling due to Desktop slot conflict with sample",
+    ),
+  );
+  expect(await manager.list()).toMatchObject({
+    configuration: { enabled: ["sample"] },
+    extensions: expect.arrayContaining([
+      expect.objectContaining({ id: "sample", enabled: true }),
+      expect.objectContaining({ id: "slot-rival", enabled: false }),
+    ]),
+  });
+
+  // 3) First install with broken backend: rolls back enabled.json and stops residual instance.
+  const brokenSource = await source(
+    "broken-worker",
+    {
+      version: "1",
+      backend: { apiVersion: 1, entry: "worker.mjs" },
+    },
+    { "worker.mjs": backend("1", true) },
+  );
+  const brokenInstalled = await manager.install({ source: brokenSource });
+  expect(brokenInstalled.replaced).toBe(false);
+  expect(diagnostics).toContainEqual(
+    expect.stringContaining(
+      "broken-worker backend failed to start after install; reverting to disabled",
+    ),
+  );
+  const listAfterBroken = await manager.list();
+  expect(listAfterBroken.configuration.enabled).toEqual(["sample"]);
+  expect(listAfterBroken.extensions).toContainEqual(
+    expect.objectContaining({
+      id: "broken-worker",
+      state: "valid",
+      enabled: false,
+      backendState: "inactive",
+    }),
+  );
+  expect(
+    JSON.parse(await readFile(path.join(dataDir, "host-extensions", "enabled.json"), "utf8")),
+  ).toMatchObject({ enabled: ["sample"] });
+
+  // 4) Update while enabled: preserves enabled state and restarts backend on new generation.
+  const updatedEnabled = await manager.update({
+    id: "sample",
+    expectedDigest: first.digest,
+    expectedActivationId: first.activationId,
+    source: await backendSource("2"),
+  });
+  expect(updatedEnabled.replaced).toBe(true);
+  reaped(pid1);
+  const pid2 = (
+    (await manager.invoke({
+      id: "sample",
+      activationId: updatedEnabled.activationId,
+      method: "probe",
+    })) as { pid: number; version: string }
+  ).pid;
+  expect(pid2).not.toBe(pid1);
+
+  // 5) Update while disabled: preserves the disabled state without starting the backend.
+  const currentRevision = (await manager.list()).configuration.revision;
+  expect(
+    await manager.select({ action: "disable", id: "sample", expectedRevision: currentRevision }),
+  ).toMatchObject({ state: "saved", configuration: { enabled: [] } });
+  reaped(pid2);
+
+  const updatedDisabled = await manager.update({
+    id: "sample",
+    expectedDigest: updatedEnabled.digest,
+    expectedActivationId: updatedEnabled.activationId,
+    source: await backendSource("3"),
+  });
+  expect(updatedDisabled.replaced).toBe(true);
+  expect(await manager.list()).toMatchObject({
+    configuration: { enabled: [] },
+    extensions: expect.arrayContaining([
+      expect.objectContaining({
+        id: "sample",
+        enabled: false,
+        backendState: "inactive",
+        manifest: expect.objectContaining({ version: "3" }),
+      }),
+    ]),
+  });
+  expect(changes.length).toBeGreaterThanOrEqual(5);
+});
+
+it("serves catalog screenshots by registered id and index, caches hits, and rejects unknown or out-of-range requests", async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+  const shotUrl = `https://github.com/owner/preview-ext/releases/download/v1.0.0/shot-${Date.now()}.png`;
+  const catalogPayload = {
+    schemaVersion: 2,
+    generatedAt: new Date().toISOString(),
+    extensions: [
+      {
+        id: "preview-ext",
+        format: "codexhost",
+        version: "1.0.0",
+        name: { en: "Preview Ext", "zh-CN": "预览插件" },
+        description: { en: "Preview test", "zh-CN": "预览测试" },
+        author: "codexhost",
+        repository: "https://github.com/owner/preview-ext",
+        targets: ["desktop", "web"],
+        apis: { page: 1 },
+        downloadUrl:
+          "https://github.com/owner/preview-ext/releases/download/v1.0.0/preview-ext.zip",
+        sha256: "a".repeat(64),
+        screenshots: [shotUrl],
+      },
+    ],
+  };
+
+  let shotFetches = 0;
+  vi.stubEnv("CODEXHOST_DESKTOP_EXTENSIONS_STATS_URL", "off");
+  vi.stubGlobal("fetch", async (input: string | URL) => {
+    const href = String(input);
+    if (href === HOST_EXTENSION_CATALOG_URL || href === HOST_EXTENSION_CATALOG_MIRROR_URL) {
+      return new Response(JSON.stringify(catalogPayload), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (href === shotUrl) {
+      shotFetches += 1;
+      return new Response(Uint8Array.from(png), { headers: { "content-type": "image/png" } });
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  });
+
+  const manager = new HostExtensionManager(dataDir, () => undefined);
+  cleanup.push(() => manager.close());
+
+  await manager.catalog({ forceRefresh: true });
+  const first = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 0,
+  });
+  expect(first).toEqual({
+    result: { mimeType: "image/png", base64: png.toString("base64") },
+  });
+  const second = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 0,
+  });
+  expect(second).toEqual(first);
+  expect(shotFetches).toBe(1);
+
+  const outOfRange = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 1,
+  });
+  expect(outOfRange).toMatchObject({ error: { code: -32000 } });
+
+  const unknownExt = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "nonexistent-ext",
+    index: 0,
+  });
+  expect(unknownExt).toMatchObject({ error: { code: -32000 } });
+
+  const rejectedExtraUrl = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 0,
+    url: "https://evil.example/ssrf.png",
+  });
+  expect(rejectedExtraUrl).toMatchObject({ error: { code: -32602 } });
 });

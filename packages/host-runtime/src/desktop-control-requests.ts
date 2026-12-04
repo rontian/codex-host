@@ -7,6 +7,7 @@ import {
 import type { ExternalHarnessId, JsonRpcRequest, JsonValue } from "@codexhost/protocol-core";
 import {
   CONSOLE_OPEN_METHOD,
+  DESKTOP_SHELL_OPEN_METHOD,
   WEB_OPEN_METHOD,
   CREDENTIAL_IMPORTS_METHOD,
   credentialImportsParamsSchema,
@@ -38,6 +39,8 @@ import {
   isHostExtensionManagementMethod,
   jsonValueSchema,
   LOADED_SESSIONS_METHOD,
+  PRODUCT_TELEMETRY_GET_METHOD,
+  PRODUCT_TELEMETRY_SET_METHOD,
   RELEASE_ANNOUNCEMENT_GET_METHOD,
   RELEASE_ANNOUNCEMENT_ACKNOWLEDGE_METHOD,
   USAGE_STATISTICS_METHOD,
@@ -50,6 +53,10 @@ import {
 } from "@codexhost/shared-contracts";
 
 import { storedPreferenceModelMigration } from "./stored-harness-preferences.js";
+import { handleRoleRequest, isRoleMethod } from "./roles-host.js";
+import { isGroupMethod } from "./group-room-requests.js";
+import type { RoleCatalogService } from "./role-catalog.js";
+import type { RoleStore } from "./role-store.js";
 import { handleCredentialImports } from "./credential-imports.js";
 import type { HostExtensionManager } from "./host-extension-manager.js";
 import { handleHostExtensionRequest } from "./host-extension-requests.js";
@@ -69,6 +76,7 @@ import {
   handleReleaseAnnouncementRequest,
   type HostReleaseAnnouncement,
 } from "./release-announcement.js";
+import { handleProductTelemetryRequest, type HostProductTelemetry } from "./product-telemetry.js";
 import type { UsageStatistics } from "./usage-statistics.js";
 
 /** The Host state and handlers that Host-level Desktop control requests act on. */
@@ -96,9 +104,14 @@ export interface DesktopControlRequestHost {
     refresh?: boolean,
   ): Promise<HarnessAccountInspectResult>;
   readonly releaseAnnouncement: HostReleaseAnnouncement | undefined;
+  readonly productTelemetry: HostProductTelemetry | undefined;
+  roles: RoleStore;
+  roleCatalog?: RoleCatalogService;
+  handleGroupRequest(request: JsonRpcRequest): Promise<void>;
   handleUpdateRequest(request: JsonRpcRequest): Promise<void>;
   handleConsoleOpen(request: JsonRpcRequest): Promise<void>;
   handleWebOpen(request: JsonRpcRequest): Promise<void>;
+  handleDesktopShellOpen(request: JsonRpcRequest): Promise<void>;
   handleCodexAccountRequest(request: JsonRpcRequest): Promise<void>;
   inspectHarness(request: JsonRpcRequest): Promise<void>;
   openHarnessWebUi(request: JsonRpcRequest): Promise<void>;
@@ -119,6 +132,18 @@ export class DesktopControlRequests {
 
   /** Returns false when `request` is not a control request, leaving it to Thread routing. */
   async handle(request: JsonRpcRequest): Promise<boolean> {
+    if (isGroupMethod(request.method)) {
+      this.#host.dispatchReply(request, () => this.#host.handleGroupRequest(request));
+      return true;
+    }
+    if (isRoleMethod(request.method)) {
+      this.#host.dispatchReply(request, async () => {
+        await this.#host.writeJson(
+          await handleRoleRequest(request, this.#host.roles, this.#host.roleCatalog),
+        );
+      });
+      return true;
+    }
     const method = request.method;
     if (isHostExtensionManagementMethod(method)) {
       this.#host.dispatchReply(request, async () => {
@@ -262,7 +287,10 @@ export class DesktopControlRequests {
     if (
       request.method === "codexhost/update/check" ||
       request.method === "codexhost/update/start" ||
-      request.method === "codexhost/update/status"
+      request.method === "codexhost/update/status" ||
+      request.method === "codexhost/update/macos-signing/status" ||
+      request.method === "codexhost/update/macos-signing/setup" ||
+      request.method === "codexhost/update/macos-signing/remove"
     ) {
       this.#host.dispatchReply(request, () => this.#host.handleUpdateRequest(request));
       return true;
@@ -278,8 +306,20 @@ export class DesktopControlRequests {
       });
       return true;
     }
+    if (method === PRODUCT_TELEMETRY_GET_METHOD || method === PRODUCT_TELEMETRY_SET_METHOD) {
+      this.#host.dispatchReply(request, async () => {
+        await this.#host.writeJson(
+          await handleProductTelemetryRequest(this.#host.productTelemetry, request),
+        );
+      });
+      return true;
+    }
     if (request.method === WEB_OPEN_METHOD) {
       this.#host.dispatchReply(request, () => this.#host.handleWebOpen(request));
+      return true;
+    }
+    if (request.method === DESKTOP_SHELL_OPEN_METHOD) {
+      this.#host.dispatchReply(request, () => this.#host.handleDesktopShellOpen(request));
       return true;
     }
     if (request.method === CONSOLE_OPEN_METHOD) {

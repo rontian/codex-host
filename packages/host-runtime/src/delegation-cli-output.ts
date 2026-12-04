@@ -9,6 +9,7 @@ import {
   type HarnessInspectResult,
   type ThreadAnswerResult,
   type ThreadCancelResult,
+  type ThreadSendMailboxResult,
   type ThreadSendResult,
   type ThreadWatchListResult,
   type ThreadWatchResult,
@@ -17,8 +18,8 @@ import { isSyntheticOrigin } from "./external-client-origin.js";
 import { remoteThreadLink } from "./remote-peer-delegation.js";
 
 /** A Thread as a link; a synthetic origin (external client or remote peer) is shown as is. */
-function targetLink(identifier: string): string {
-  return isSyntheticOrigin(identifier) ? identifier : threadLink(identifier);
+function targetLink(identifier: string, hostId?: string): string {
+  return isSyntheticOrigin(identifier) ? identifier : threadLink(identifier, hostId);
 }
 
 export type DelegationCliFormat = "json" | "compact" | "text";
@@ -29,7 +30,9 @@ function threadLink(threadId: string, hostId?: string): string {
     : `codex://threads/${threadId}`;
 }
 
-function watchOutput(watch: DelegationStartResult["watch"]): { watch?: unknown } {
+function watchOutput(watch: DelegationStartResult["watch"] | ThreadSendMailboxResult["watch"]): {
+  watch?: unknown;
+} {
   if (!watch) return {};
   if (watch.state === "notRegistered") return { watch };
   return {
@@ -37,7 +40,9 @@ function watchOutput(watch: DelegationStartResult["watch"]): { watch?: unknown }
       state: watch.state,
       notify: targetLink(watch.notifyThreadId),
       timeoutMs: watch.timeoutMs,
-      ...(watch.pendingQuestions?.length ? { pendingQuestions: watch.pendingQuestions } : {}),
+      ...("pendingQuestions" in watch && watch.pendingQuestions?.length
+        ? { pendingQuestions: watch.pendingQuestions }
+        : {}),
     },
   };
 }
@@ -180,11 +185,12 @@ export function compactDelegationOutput(
       };
     }
     case "thread send": {
-      const result = body as ThreadSendResult;
+      const result = body as ThreadSendResult | ThreadSendMailboxResult;
       return {
         thread: threadLink(result.threadId, result.hostId),
         harnessId: result.harnessId,
         status: result.status,
+        ...(result.delivery ? { delivery: result.delivery } : {}),
         ...watchOutput(result.watch),
       };
     }
@@ -212,7 +218,7 @@ export function compactDelegationOutput(
     case "thread watch": {
       const result = body as ThreadWatchResult;
       return {
-        thread: threadLink(result.threadId),
+        thread: threadLink(result.threadId, result.hostId),
         notify: targetLink(result.notifyThreadId),
         state: result.state,
         status: result.status,
@@ -225,6 +231,7 @@ export function compactDelegationOutput(
       return {
         watches: result.watches.map(
           ({
+            hostId,
             threadId,
             notifyThreadId,
             state,
@@ -235,8 +242,10 @@ export function compactDelegationOutput(
             taskName,
             threadStatus,
             watchedForMs,
+            message,
+            from,
           }) => ({
-            thread: threadLink(threadId),
+            thread: threadLink(threadId, hostId),
             notify: targetLink(notifyThreadId),
             state,
             ...(outcome ? { outcome } : {}),
@@ -246,6 +255,8 @@ export function compactDelegationOutput(
             ...(taskName ? { taskName } : {}),
             ...(threadStatus ? { threadStatus } : {}),
             ...(watchedForMs !== undefined ? { watchedForMs } : {}),
+            ...(message !== undefined ? { message } : {}),
+            ...(from ? { from: targetLink(from) } : {}),
           }),
         ),
       };
@@ -253,13 +264,34 @@ export function compactDelegationOutput(
     case "thread list": {
       const result = body as DelegationThreadListResult;
       return {
-        threads: result.threads.map(({ deepLink, harnessId, status, title, cwd }) => ({
-          thread: deepLink,
-          harnessId,
-          status,
-          ...(title ? { title } : {}),
-          ...(cwd ? { cwd } : {}),
-        })),
+        threads: result.threads.map(
+          ({
+            hostId,
+            deepLink,
+            harnessId,
+            status,
+            title,
+            cwd,
+            parentThreadId,
+            model,
+            thinking,
+            turnCount,
+            turnStartedAt,
+          }) => ({
+            thread: deepLink,
+            harnessId,
+            status,
+            ...(title ? { title } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(parentThreadId
+              ? { parent: targetLink(parentThreadId, hostId ?? result.hostId) }
+              : {}),
+            ...(model ? { model } : {}),
+            ...(thinking ? { thinking } : {}),
+            ...(turnCount !== undefined ? { turnCount } : {}),
+            ...(turnStartedAt ? { turnStartedAt } : {}),
+          }),
+        ),
         nextCursor: result.nextCursor,
       };
     }

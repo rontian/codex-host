@@ -20,6 +20,7 @@ import {
 import { threadTreeOrderSource, workspaceTreeMembers } from "../src/client/thread-tree-order.ts";
 import {
   archiveCandidates,
+  deleteCandidates,
   isLocalThreadTreeMember,
   runningSubagentsInThreadSubtree,
   runningThreadSubtree,
@@ -64,6 +65,29 @@ const state: SessionRowState = {
   archivedSessionIds: [],
   archivedFilter: "default",
 };
+
+it("shows project history in Recents once its workspace is removed", () => {
+  const list = {
+    ...catalog(row("removed-project-history"), row("remaining-project-history"), row("recent")),
+    workspaceOnlyIds: [id("removed-project-history"), id("remaining-project-history")],
+  };
+  const removed = workspace("removed", "removed-project-history");
+  const remaining = workspace("remaining", "remaining-project-history");
+  const rowsByGroup = (workspaces: WorkspaceView[]) =>
+    deriveGroups(list, workspaces, state, new Map(), {
+      expandedGroups: ["removed", "remaining", ""],
+    }).map((group) => [group.key, group.sessions.map((session) => session.id)]);
+
+  assert.deepEqual(rowsByGroup([removed, remaining]), [
+    ["removed", ["removed-project-history"]],
+    ["remaining", ["remaining-project-history"]],
+    ["", ["recent"]],
+  ]);
+  assert.deepEqual(rowsByGroup([remaining]), [
+    ["remaining", ["remaining-project-history"]],
+    ["", ["recent", "removed-project-history"]],
+  ]);
+});
 
 it("builds a three-layer tree with descendant IDs, depth, recency and all activity kinds", () => {
   const source = [
@@ -175,6 +199,78 @@ it("pins a whole subtree once, outside ordinary workspace and flat roots", () =>
   assert.deepEqual(
     groups[0]?.sessions.map((node) => node.id),
     ["other"],
+  );
+});
+
+it("keeps pinned sessions in Recents and non-floating flat lists by recency while preserving workspace, custom-section, archive, and unpin rules", () => {
+  const list = catalog(
+    row("newest", null, 500),
+    row("pinned-mid", null, 300),
+    row("sectioned", null, 450),
+    row("archived", null, 400),
+    row("pinned-old", null, 100),
+    row("older", null, 200),
+  );
+  const workspaces = [
+    workspace("ws", "newest", "pinned-mid", "sectioned", "archived", "pinned-old", "older"),
+  ];
+  const rowState: SessionRowState = {
+    pinnedSessionIds: [id("pinned-old"), id("pinned-mid")],
+    sectionedSessionIds: new Set([id("sectioned")]),
+    archivedSessionIds: [id("archived")],
+    archivedFilter: "default",
+  };
+
+  // Pinned section keeps pinned sessions in pin order.
+  const pins = deriveFlat(list, rowState.pinnedSessionIds, rowState, new Map()).filter(
+    (node) => node.pinned,
+  );
+  assert.deepEqual(
+    pins.map((node) => node.id),
+    ["pinned-old", "pinned-mid"],
+  );
+
+  // Workspace group still excludes pinned, sectioned, and archived rows;
+  // Recents keeps pinned rows strictly by recency while excluding sectioned and archived rows.
+  const groups = deriveGroups(list, workspaces, rowState, new Map(), {
+    expandedGroups: ["ws", ""],
+    excludePinned: true,
+  });
+  assert.deepEqual(
+    groups.find((group) => group.key === "ws")?.sessions.map((node) => node.id),
+    ["newest", "older"],
+  );
+  assert.deepEqual(
+    groups.find((group) => group.key === "")?.sessions.map((node) => node.id),
+    ["newest", "pinned-mid", "older", "pinned-old"],
+  );
+
+  // Flat list without pinned fronting matches Recents chronological order and excludes sectioned rows.
+  const chronologicalIds = orderByRecency(list.ids, list.byId);
+  const flatRows = deriveFlat(list, chronologicalIds, rowState, new Map(), undefined, {
+    floatPinned: false,
+  }).filter((node) => !rowState.sectionedSessionIds?.has(node.id));
+  assert.deepEqual(
+    flatRows.map((node) => node.id),
+    ["newest", "pinned-mid", "older", "pinned-old"],
+  );
+
+  // Unpinning removes from Pinned, restores to its Workspace group, and keeps its Recents slot unchanged.
+  const unpinnedState: SessionRowState = {
+    ...rowState,
+    pinnedSessionIds: [id("pinned-old")],
+  };
+  const afterUnpinGroups = deriveGroups(list, workspaces, unpinnedState, new Map(), {
+    expandedGroups: ["ws", ""],
+    excludePinned: true,
+  });
+  assert.deepEqual(
+    afterUnpinGroups.find((group) => group.key === "ws")?.sessions.map((node) => node.id),
+    ["newest", "pinned-mid", "older"],
+  );
+  assert.deepEqual(
+    afterUnpinGroups.find((group) => group.key === "")?.sessions.map((node) => node.id),
+    ["newest", "pinned-mid", "older", "pinned-old"],
   );
 });
 
@@ -596,4 +692,22 @@ it("matches full derivation when reusing precomputed forest and order sources, a
     pinOrderSource(workspaces, list, state, precomputedOrder),
     pinOrderSource(workspaces, list, state),
   );
+});
+
+it("collects delete candidates in leaf-first order including archived children while excluding forks", () => {
+  const fork = row("fork", null);
+  fork.projectionValues = { ...fork.projectionValues, archiveForkParent: "root" };
+  const grandchild = { ...row("grandchild", "child"), running: true };
+  const list = catalog(
+    row("root"),
+    row("child", "root"),
+    grandchild,
+    row("archived-child", "root"),
+    fork,
+  );
+  assert.deepEqual(deleteCandidates(list, id("root")), [
+    { id: id("grandchild"), title: "grandchild", running: true },
+    { id: id("child"), title: "child", running: false },
+    { id: id("archived-child"), title: "archived-child", running: false },
+  ]);
 });

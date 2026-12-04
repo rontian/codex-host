@@ -303,6 +303,7 @@ export function expectedNpmPackagePaths(target) {
     "app/console-server.mjs",
     "app/console-web.js",
     "app/desktop-controller.mjs",
+    "app/desktop-mcp-client.mjs",
     "app/host-runtime.mjs",
     "app/renderer-extension.js",
     ...preinstalledHarnessPluginPaths(),
@@ -568,12 +569,20 @@ const npmCliPath =
   homebrewNpmCliPath(process.execPath) ??
   pathNpmCliPath();
 if (!npmCliPath) fail("could not locate the npm CLI used to update this global installation");
+const resolvedLocale =
+  process.env.LC_ALL ??
+  process.env.LC_MESSAGES ??
+  process.env.LANG ??
+  Intl.DateTimeFormat().resolvedOptions().locale;
 const updateEnvironment = {
   ...process.env,
   CODEXHOST_NPM_NODE_PATH: process.execPath,
   CODEXHOST_NPM_CLI_PATH: path.resolve(npmCliPath),
   CODEXHOST_NPM_LAUNCHER_PATH: fileURLToPath(import.meta.url),
   CODEXHOST_NPM_PACKAGE_ROOT: packageRoot,
+  ...(resolvedLocale && !process.env.CODEXHOST_UI_LOCALE
+    ? { CODEXHOST_UI_LOCALE: resolvedLocale }
+    : {}),
 };
 // A managed SSH installation deliberately exports these variables from the
 // remote login profile so stock Codex can enter the remote Host. When this npm
@@ -608,6 +617,8 @@ if (userArguments.length === 0) {
   userArguments[0] === "inspect" ||
   userArguments[0] === "status" ||
   userArguments[0] === "autostart" ||
+  userArguments[0] === "shortcut" ||
+  userArguments[0] === "macos-signing" ||
   userArguments[0] === "app" ||
   userArguments[0] === "launch-prefs"
 ) {
@@ -654,10 +665,12 @@ if (userArguments.length === 0) {
       "  codexhost stop",
       "  codexhost status",
       "  codexhost autostart on|off|status",
+      "  codexhost shortcut install|remove|status [--json]",
+      "  codexhost macos-signing status|setup|remove [--app <path>] [--json]",
       "  codexhost console",
       "  codexhost update",
       "  codexhost launch [launcher options]",
-      "  codexhost remote install|start|stop|status|uninstall",
+      "  codexhost remote install|start|stop|restart|status|uninstall",
       "  codexhost broker install|status|stop|uninstall",
       "  codexhost host ensure|stop [--data directory]",
       "  codexhost host info [--refresh true|false]",
@@ -767,7 +780,13 @@ if (consoleArguments !== null) {
   // those plugin factories; Claude Code keeps the legacy unlabelled invocation.
   // Install only registers them: the remote Host starts a broker on demand for an
   // installed Harness and the broker exits when idle.
-  const nativeBrokerHarnessIds = ["claude-code", "codebuddy", "workbuddy", "cursor-cli"];
+  const nativeBrokerHarnessIds = [
+    "claude-code",
+    "codebuddy",
+    "workbuddy",
+    "workbuddy-cn",
+    "cursor-cli",
+  ];
   const runNativeBroker = (command) => {
     let index = 0;
     let firstFailure = 0;
@@ -958,6 +977,7 @@ codexhost stop
 codexhost remote install
 codexhost remote start
 codexhost remote stop
+codexhost remote restart
 codexhost remote status
 codexhost remote uninstall
 codexhost broker status
@@ -1097,6 +1117,7 @@ export async function validateNpmPackage({ packageRoot, target, root }) {
         "app/console-server.mjs",
         "app/console-web.js",
         "app/desktop-controller.mjs",
+        "app/desktop-mcp-client.mjs",
         "app/renderer-extension.js",
       ].includes(file.relative)
     ) {

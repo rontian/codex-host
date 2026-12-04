@@ -1,7 +1,12 @@
+import { THREAD_TREE_WATCH_METHOD, threadTreeWatchParamsSchema } from "@codexhost/shared-contracts";
 import { expect, it, vi } from "vitest";
 import type { JsonObject } from "@codexhost/protocol-core";
 import { SharedThreadBridge } from "../src/shared-thread-bridge.js";
-import type { SharedThreadPeer } from "../src/shared-thread-peer.js";
+import { SHARED_THREAD_LIST_METHOD, type SharedThreadPeer } from "../src/shared-thread-peer.js";
+import {
+  SHARED_SECTIONS_CHANGED_METHOD,
+  SHARED_SECTIONS_WATCH_METHOD,
+} from "../src/external-thread-sections.js";
 
 const PAGE = 200;
 
@@ -9,16 +14,25 @@ function fakePeer(total: number) {
   const rows = Array.from({ length: total }, (_, index) => ({ id: `shared-${index}` }));
   const listeners = new Set<(message: JsonObject) => void>();
   const listCalls: JsonObject[] = [];
+  const strictListCalls: JsonObject[] = [];
   const ended = Promise.withResolvers<undefined>();
   let fail = false;
+  let acknowledgeComplete = true;
   const peer: SharedThreadPeer = {
     request: async (method, params) => {
-      if (method !== "thread/list") return { result: {} };
-      listCalls.push(params);
+      if (method !== "thread/list" && method !== SHARED_THREAD_LIST_METHOD) return { result: {} };
+      const strict = method === SHARED_THREAD_LIST_METHOD;
+      (strict ? strictListCalls : listCalls).push(params);
       if (fail) return { error: { code: -1, message: "busy" } };
       const offset = typeof params.cursor === "string" ? Number(params.cursor) : 0;
       const next = offset + PAGE < rows.length ? String(offset + PAGE) : null;
-      return { result: { data: rows.slice(offset, offset + PAGE), nextCursor: next } };
+      return {
+        result: {
+          data: rows.slice(offset, offset + PAGE),
+          nextCursor: next,
+          ...(strict && acknowledgeComplete ? { complete: true } : {}),
+        },
+      };
     },
     respond: async () => undefined,
     subscribe: (listener) => {
@@ -34,6 +48,10 @@ function fakePeer(total: number) {
   return {
     peer,
     listCalls,
+    strictListCalls,
+    acknowledgeComplete: (value: boolean) => {
+      acknowledgeComplete = value;
+    },
     notify: (message: JsonObject) => {
       for (const listener of listeners) listener(message);
     },
@@ -126,7 +144,11 @@ it("refreshes history on reconnection and forwards new events once", async () =>
     await first.peer.closed;
     available = second.peer;
     expect(await bridge.list(query)).toHaveLength(1_001);
-    expect(publish).not.toHaveBeenCalled();
+    expect(publish).toHaveBeenCalledExactlyOnceWith({
+      method: SHARED_SECTIONS_CHANGED_METHOD,
+      params: {},
+    });
+    publish.mockClear();
 
     const renamed = { method: "thread/name/updated", params: { threadId: "shared-0" } };
     first.notify(renamed);
@@ -134,6 +156,78 @@ it("refreshes history on reconnection and forwards new events once", async () =>
     expect(publish).toHaveBeenCalledExactlyOnceWith(renamed);
   } finally {
     bridge.close();
+  }
+});
+
+it.each(["transport", "RPC"] as const)(
+  "recovers section updates after a %s watch failure without overlapping requests",
+  async (failure) => {
+    const shared = fakePeer(1);
+    const request = shared.peer.request;
+    const retry = Promise.withResolvers<JsonObject>();
+    let attempts = 0;
+    let section = "Research";
+    let watching = false;
+    shared.peer.request = async (method, params) => {
+      if (method === "thread/list")
+        return { result: { data: [{ id: "shared-0", section }], nextCursor: null } };
+      if (method !== SHARED_SECTIONS_WATCH_METHOD) return request(method, params);
+      if (++attempts === 1) {
+        if (failure === "transport") throw new Error("Watch timed out");
+        return { error: { code: -32000, message: "Owner is busy" } };
+      }
+      const reply = await retry.promise;
+      watching = true;
+      return reply;
+    };
+    const bridge = bridgeFor(shared.peer);
+    const publish = vi.fn();
+    const changed = { method: SHARED_SECTIONS_CHANGED_METHOD, params: {} };
+    vi.useFakeTimers();
+    bridge.start(publish);
+    try {
+      expect(await bridge.list(query)).toEqual([{ id: "shared-0", section: "Research" }]);
+      section = "Review";
+      expect(await bridge.list(query)).toEqual([{ id: "shared-0", section: "Research" }]);
+      expect(attempts).toBe(1);
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(attempts).toBe(2);
+      retry.resolve({ result: {} });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(publish).toHaveBeenCalledExactlyOnceWith(changed);
+      expect(await bridge.list(query)).toEqual([{ id: "shared-0", section: "Review" }]);
+      section = "Done";
+      if (watching) shared.notify(changed);
+      expect(await bridge.list(query)).toEqual([{ id: "shared-0", section: "Done" }]);
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(attempts).toBe(2);
+    } finally {
+      bridge.close();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("does not retry an unsupported section watch on the same peer", async () => {
+  const shared = fakePeer(1);
+  const request = shared.peer.request;
+  const requests = vi.spyOn(shared.peer, "request").mockImplementation(async (method, params) => {
+    if (method === SHARED_SECTIONS_WATCH_METHOD)
+      return { error: { code: -32601, message: "Method not found" } };
+    return request(method, params);
+  });
+  const bridge = bridgeFor(shared.peer);
+  vi.useFakeTimers();
+  bridge.start(() => undefined);
+  try {
+    expect(await bridge.list(query)).toEqual([{ id: "shared-0" }]);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(
+      requests.mock.calls.filter(([method]) => method === SHARED_SECTIONS_WATCH_METHOD),
+    ).toHaveLength(1);
+  } finally {
+    bridge.close();
+    vi.useRealTimers();
   }
 });
 
@@ -182,6 +276,29 @@ it("does not keep a failed walk", async () => {
   expect(await bridge.list(query)).toHaveLength(10);
 });
 
+it("never uses a best-effort walk as proof of completeness", async () => {
+  const shared = fakePeer(250);
+  const bridge = bridgeFor(shared.peer);
+  const strict = { requireComplete: true };
+  expect(await bridge.list(query)).toHaveLength(250);
+
+  shared.acknowledgeComplete(false);
+  await expect(bridge.list(query, strict)).rejects.toThrow("did not confirm complete Thread list");
+  expect(shared.listCalls).toHaveLength(2);
+  expect(shared.strictListCalls).toHaveLength(1);
+  expect(await bridge.list(query)).toHaveLength(250);
+
+  shared.acknowledgeComplete(true);
+  expect(await bridge.list(query, strict)).toHaveLength(250);
+  expect(shared.strictListCalls.map(({ cursor }) => cursor)).toEqual([null, null, "200"]);
+  expect(await bridge.list({ ...query, cursor: "upstream-next" }, strict)).toHaveLength(250);
+  expect(shared.strictListCalls).toHaveLength(3);
+
+  shared.failNext(true);
+  await expect(bridge.list(query, strict)).rejects.toThrow("Shared Thread list failed");
+  expect(await bridge.list(query)).toHaveLength(250);
+});
+
 it("walks again after a routed section move, which has no Thread notification", async () => {
   const threadId = "01984de2-8f74-7c91-a3b2-5c5e937cf319";
   const pinned = "01984de2-8f74-7c91-a3b2-5c5e937cf318";
@@ -219,4 +336,24 @@ it("walks again after a routed section move, which has no Thread notification", 
     }),
   ).toEqual({ id: 1, result: {} });
   expect(await bridge.list(pinnedList)).toEqual([{ id: threadId }]);
+});
+
+it("falls back to the legacy tree watch when an older owner rejects subscription options", async () => {
+  const { peer } = fakePeer(0);
+  const snapshot = { revision: 1, parents: {}, nodes: {}, truncated: false };
+  peer.request = async (method, params) => {
+    if (method !== THREAD_TREE_WATCH_METHOD) return { result: {} };
+    return threadTreeWatchParamsSchema.safeParse(params).success
+      ? { result: { subscriptionId: "legacy", snapshot } }
+      : { error: { code: -32602 } };
+  };
+  const bridge = bridgeFor(peer);
+  try {
+    const listener = vi.fn();
+    const stop = bridge.watchTree(listener);
+    await vi.waitFor(() => expect(listener).toHaveBeenLastCalledWith(snapshot));
+    stop();
+  } finally {
+    bridge.close();
+  }
 });

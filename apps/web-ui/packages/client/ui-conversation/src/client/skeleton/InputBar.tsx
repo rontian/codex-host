@@ -142,6 +142,7 @@ export const InputBar = memo(function InputBar({
     "plan",
     (plan) => plan !== undefined && (plan.pending ? !plan.active : plan.active),
   );
+  const codexPlanMode = useProjection("codexPlanMode");
   // Absent (undefined: no frame yet) and cleared (null) both mean no goal.
   const hasGoal = useProjection("goal", (goal) => goal != null);
   // Session-maybe: the machine faces are absent together while no session is
@@ -663,7 +664,7 @@ export const InputBar = memo(function InputBar({
           // (the gate never consults plan mode), so the actionable hint wins.
           canSteerQueue
           ? t("placeholder.steerQueue")
-          : planActive
+          : (codexPlanMode ?? planActive)
             ? t("placeholder.plan")
             : t("placeholder.default"));
 
@@ -827,12 +828,7 @@ export const InputBar = memo(function InputBar({
             <div className={css.controlScroll} data-toolbar-scroll>
               <div className={css.tools} hidden={activity} data-composer-tools>
                 <div className={css.addSeat} data-toolbar-fixed="start">
-                  <Tooltip
-                    portal={toolbarLayout.phone}
-                    label={commandMenuLabel}
-                    side="top"
-                    delayMs={500}
-                  >
+                  <Tooltip portal label={commandMenuLabel} side="top" delayMs={500}>
                     <button
                       type="button"
                       className={css.add}
@@ -915,7 +911,7 @@ export const InputBar = memo(function InputBar({
                 <div className={css.submitSeat} data-toolbar-fixed="end">
                   {interruptible && (
                     <Tooltip
-                      portal={toolbarLayout.phone}
+                      portal
                       label={t("input.stop")}
                       shortcutKeys={stopKeys}
                       side="top"
@@ -937,7 +933,7 @@ export const InputBar = memo(function InputBar({
                     </Tooltip>
                   )}
                   <Tooltip
-                    portal={toolbarLayout.phone}
+                    portal
                     label={primaryStops ? t("input.stop") : primaryLabel}
                     shortcutKeys={primaryStops ? stopKeys : undefined}
                     side="top"
@@ -972,7 +968,7 @@ export const InputBar = memo(function InputBar({
           </div>
         </div>
       </div>
-      <div className={css.dock} data-composer-dock>
+      <div className={css.dock} data-composer-dock data-cx-region="composer-dock">
         {variant === "composer" && input !== undefined && sessionId !== undefined
           ? renderSlot("conversation.composer.dock", {})
           : null}

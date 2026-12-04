@@ -6,15 +6,18 @@ import {
   type THREAD_STEER_STRICT_TARGET_FIELD,
   type ClientFileOperation,
   type ClientThreadImportSource,
+  type ThreadRoleSnapshot,
   type ClientThreadSnapshot,
   type WebFileDiff,
   type WebToolOutputReference,
   type WebTurnFileSummary,
 } from "@codexhost/shared-contracts";
 import { externalImportHistoryItems } from "./ch-external-import-history.ts";
+import { nativeHeartbeatText } from "./native-heartbeat.ts";
 import { conversationItems } from "./ch-file-operations.ts";
 import { SessionLog, type ProjectionListener } from "./session-log.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
+import { threadRecencyMs } from "./ch-thread-time.ts";
 import { summarizeTurnDiffs } from "./ch-turn-changes.ts";
 import { RpcError } from "./transport.ts";
 import { localImagePath } from "./native-user-input.ts";
@@ -55,12 +58,14 @@ export interface ChThread {
   id: string;
   cwd: string;
   modelProvider: string;
+  archived?: boolean;
   workspaceKind?: "projectless";
   projectId?: string | null;
   name?: string | null | undefined;
   preview?: string | undefined;
   createdAt: number;
   updatedAt: number;
+  recencyAt?: number | null | undefined;
   status: { type: string };
   turns: ChTurn[];
   historyMode?: "legacy" | "paginated";
@@ -69,6 +74,8 @@ export interface ChThread {
   canAcceptDirectInput?: boolean;
   [THREAD_STEER_STRICT_TARGET_FIELD]?: boolean;
   codexhostImportSource?: ClientThreadImportSource | undefined;
+  /** Role identity copied when the Thread started; the Role itself may later change or vanish. */
+  roleSnapshot?: ThreadRoleSnapshot | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -147,6 +154,9 @@ function itemOf(
 ): HostItem | undefined {
   const itemId = item.id;
   switch (item.type) {
+    case "plan":
+      if (typeof item.text !== "string" || !item.text.trim()) return undefined;
+      return { type: "agentMessage", itemId, text: projectText(item.text) };
     case "agentMessage":
       return {
         type: "agentMessage",
@@ -586,7 +596,7 @@ export class ChThreadView {
     this.log.setProjection("codexhostImportSource", thread.codexhostImportSource ?? null);
     this.log.setProjection("sessionListMetadata", {
       blank: thread.turns.length === 0,
-      lastPromptAt: thread.updatedAt * 1000,
+      lastPromptAt: threadRecencyMs(thread),
     });
     try {
       this.projectTurns(thread, projectionsByTurn);
@@ -636,7 +646,14 @@ export class ChThreadView {
 
   private displayItems(turn: ChTurn): ChItem[] {
     const items = conversationItems(turn);
-    return this.harnessId === "codex" ? externalImportHistoryItems(turn, items) : items;
+    if (this.harnessId !== "codex") return items;
+    return externalImportHistoryItems(turn, items).map((item) => {
+      if (item.type !== "agentMessage" || (item.phase != null && item.phase !== "final_answer"))
+        return item;
+      const original = String(item.codexhostNativeText ?? item.text ?? "");
+      const text = nativeHeartbeatText(original, finished(turn.status));
+      return text === original ? item : { ...item, text, codexhostNativeText: text };
+    });
   }
 
   private publishMessageTimes(): void {
@@ -743,8 +760,8 @@ export class ChThreadView {
         this.turns.set(turn.id, view);
       }
       if (!complete) this.log.clock = undefined;
-      if (view.done) continue;
-      const projector = view.projector!;
+      const projector = view.projector;
+      if (view.done || !projector) continue;
       const reasoningPreviewIds = new Set(
         items.filter((item) => item.type === "reasoning").map((item) => item.id),
       );

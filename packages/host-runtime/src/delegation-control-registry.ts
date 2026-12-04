@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import type { JsonObject, JsonValue } from "@codexhost/protocol-core";
 import {
+  isDesktopSshHostId,
   PEER_DELEGATION_MAX_HOPS,
   jsonValueSchema,
+  peerWatchNudgeParamsSchema,
   type PeerDelegationHostsResult,
   type PeerDelegationOperation,
 } from "@codexhost/shared-contracts";
+import { ClientChannelRequestError } from "./client-channel-error.js";
 
 import {
   getCallerAuthContext,
@@ -28,9 +32,11 @@ import {
   type ThreadAnswerResult,
   type ThreadCancelInput,
   type ThreadCancelResult,
+  type DelegationThreadListItem,
   type ThreadListInput,
   type ThreadReadInput,
   type ThreadSendInput,
+  type ThreadMailInput,
   type ThreadSendResult,
   type ThreadWaitInput,
   type ThreadWatchInput,
@@ -40,6 +46,7 @@ import {
   listSortSeconds,
   mergeThreadListPages,
 } from "./delegation-thread-list-merge.js";
+import { withinCwdPrefix } from "./delegation-thread-list-details.js";
 import { DelegationWatchService, type ClientEventSink } from "./delegation-watch.js";
 import type { DelegationWatchStore } from "./delegation-watch-store.js";
 import { clientOrigin, isPeerOrigin, isSyntheticOrigin } from "./external-client-origin.js";
@@ -51,6 +58,7 @@ import {
   dispatchPeerDelegationRequest,
   isRemoteHostId,
   isRemotePeerHostId,
+  parseThreadReferenceInput,
   raceWithAbort,
   remoteNextHints,
   remoteThreadLink,
@@ -60,8 +68,55 @@ import {
 } from "./remote-peer-delegation.js";
 
 const REF_CURSOR_PREFIX = "ref:";
+const CWD_PREFIX_CURSOR_PREFIX = "cwd-prefix:";
 const MAX_LINEAGE_DEPTH = 64;
 const MAX_PEER_START_CACHE = 500;
+
+function encodeCwdPrefixCursor(cwdPrefix: string, cursor: string): string {
+  return `${CWD_PREFIX_CURSOR_PREFIX}${Buffer.from(
+    JSON.stringify({ cwdPrefix, cursor }),
+    "utf8",
+  ).toString("base64url")}`;
+}
+
+function isCwdPrefixCursor(cursor: string): boolean {
+  return cursor.startsWith(CWD_PREFIX_CURSOR_PREFIX);
+}
+
+function decodeCwdPrefixCursor(cursor: string, expectedCwdPrefix: string): string {
+  if (!isCwdPrefixCursor(cursor)) {
+    throw new DelegationControlError(
+      "INVALID_ARGUMENT",
+      "List cursor does not match the current query",
+    );
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(
+      Buffer.from(cursor.slice(CWD_PREFIX_CURSOR_PREFIX.length), "base64url").toString("utf8"),
+    );
+  } catch {
+    throw new DelegationControlError("INVALID_ARGUMENT", "List cursor is invalid");
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new DelegationControlError("INVALID_ARGUMENT", "List cursor is invalid");
+  }
+  const parsed = value as { cwdPrefix?: unknown; cursor?: unknown };
+  if (
+    typeof parsed.cwdPrefix !== "string" ||
+    typeof parsed.cursor !== "string" ||
+    parsed.cursor.length === 0
+  ) {
+    throw new DelegationControlError("INVALID_ARGUMENT", "List cursor is invalid");
+  }
+  if (parsed.cwdPrefix !== expectedCwdPrefix) {
+    throw new DelegationControlError(
+      "INVALID_ARGUMENT",
+      "List cursor does not match the current query",
+    );
+  }
+  return parsed.cursor;
+}
 
 /** Adds references to a result only when there are some, so existing output stays unchanged. */
 function withRefs<T extends object>(value: T, refs: readonly string[]): T {
@@ -107,6 +162,13 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
       peerStartStore?: PeerStartIdempotencyStore;
       remoteWaitPollIntervalsMs?: readonly number[];
       watchStore?: DelegationWatchStore;
+      watchOptions?: {
+        pollIntervalMs?: number;
+        remotePollIntervalMs?: number;
+        remoteReadTimeoutMs?: number;
+        unreadableGraceMs?: number;
+        remoteUnreadableGraceMs?: number;
+      };
       refs?: ThreadRefsStore;
       clientEvents?: ClientEventSink;
     } = {},
@@ -118,6 +180,9 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
     this.#remoteWaitPollIntervalsMs = options.remoteWaitPollIntervalsMs;
     this.#refs = options.refs;
     this.#watchService = new DelegationWatchService(this, {
+      ...(options.watchOptions ?? {}),
+      readRemote: (hostId, threadId, callOptions) =>
+        this.#readRemotePeerVerified(hostId, threadId, callOptions),
       ...(options.diagnose ? { diagnose: options.diagnose } : {}),
       ...(options.watchStore ? { store: options.watchStore } : {}),
       ...(options.clientEvents ? { clientEvents: options.clientEvents } : {}),
@@ -336,6 +401,8 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
   /** Handle an authenticated inbound Peer delegation request arriving over the local Client Channel. */
   async handlePeerDelegationChannelRequest(params: unknown): Promise<{ result: JsonValue }> {
     const result = await dispatchPeerDelegationRequest(this, params, {
+      roleHarness: async (slug, input) =>
+        (await this.#registrationForStart(input)).roleHarness?.(slug),
       onRemoteThreadStarted: (threadId, hopCount) => {
         this.markRemoteOriginThread(threadId, hopCount);
       },
@@ -430,6 +497,42 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
       : this.#remotePeer.call(request))) as T;
   }
 
+  async #readRemotePeerVerified(
+    hostId: string,
+    threadId: string,
+    callOptions?: RemotePeerCallOptions,
+  ): Promise<DelegationThreadSnapshot> {
+    const snapshot = await this.#callRemotePeerVerified<DelegationThreadSnapshot>(
+      hostId,
+      "read",
+      { threadId, view: "result" },
+      callOptions,
+    );
+    if (!snapshot || typeof snapshot !== "object" || snapshot.threadId !== threadId) {
+      throw new DelegationControlError(
+        "INTERNAL_ERROR",
+        "Remote Peer returned an invalid Thread snapshot",
+      );
+    }
+    return { ...snapshot, hostId };
+  }
+
+  /** Wake active watches targeting a paired remote Peer (or one Thread on it). */
+  nudgeRemoteWatch(hostId: string, threadId?: string): void {
+    if (!isRemotePeerHostId(hostId)) return;
+    this.#watchService.nudge(threadId, hostId);
+  }
+
+  /** Handle an internal Peer watch nudge arriving over the local Client Channel. */
+  handlePeerWatchNudgeChannelRequest(params: unknown): { result: JsonValue } {
+    const parsed = peerWatchNudgeParamsSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new ClientChannelRequestError(-32602, "Invalid peer watch nudge parameters");
+    }
+    this.nudgeRemoteWatch(parsed.data.hostId, parsed.data.threadId);
+    return { result: { ok: true } };
+  }
+
   async #callRemotePeer<T>(
     hostId: string,
     operation: PeerDelegationOperation,
@@ -440,6 +543,13 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
   ): Promise<T> {
     await this.#verifyRemoteCaller(authContext, callerThreadId, hostId);
     return this.#callRemotePeerVerified<T>(hostId, operation, input, callOptions);
+  }
+
+  get groups() {
+    return (
+      this.#harnessCatalog?.groups ??
+      [...this.#registrations].find((registration) => registration.groups)?.groups
+    );
   }
 
   get size(): number {
@@ -508,7 +618,13 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
 
   async start(input: DelegationStartInput): Promise<DelegationStartResult> {
     const authContext = getCallerAuthContext(input);
-    const { hostId, callerThreadId, refs: requested, ...start } = input;
+    const {
+      hostId,
+      callerThreadId,
+      sourceHostId: _sourceHostId,
+      refs: requested,
+      ...start
+    } = input;
     // Validated before anything is created, so a bad reference never leaves a Thread behind.
     const own = normalizeRefs(requested);
     if (isRemoteHostId(hostId)) {
@@ -574,7 +690,12 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
         ? await this.#inspectLineage(parentForPrecheck)
         : callerLineage;
 
-    const result = await (await this.#registrationForStart(localStart)).start(localStart);
+    const owner = await this.#registrationForStart(localStart);
+    const sourceHostId =
+      authContext?.kind === "agent" && typeof trustedCaller === "string"
+        ? await this.#callerSshHost(trustedCaller, !!authContext.boundThreadId)
+        : undefined;
+    const result = await owner.start(sourceHostId ? { ...localStart, sourceHostId } : localStart);
     const parent = result.parentThreadId ?? localStart.parentThreadId;
     if (callerLineage.kind === "remote") {
       this.markRemoteOriginThread(result.threadId, callerLineage.hops);
@@ -599,25 +720,28 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
         "INVALID_ARGUMENT",
         "steer and interrupt are mutually exclusive",
       );
-    const { hostId, callerThreadId, ...local } = input;
-    if (isRemoteHostId(hostId)) {
-      const result = await this.#callRemotePeer<ThreadSendResult>(
-        hostId,
-        "send",
-        local,
-        authContext,
-        callerThreadId,
-      );
-      return {
-        ...result,
-        hostId,
-        next: remoteNextHints(result.threadId, hostId),
+    const { hostId, callerThreadId, sourceHostId: _sourceHostId, ...local } = input;
+    const sameSshHost =
+      isDesktopSshHostId(hostId) &&
+      (await this.#callerRunsOnHost(hostId, callerThreadId, authContext, true));
+    if (isRemoteHostId(hostId) && !sameSshHost) {
+      await this.#verifyRemoteCaller(authContext, callerThreadId, hostId);
+      const sendRemote = async (): Promise<ThreadSendResult> => {
+        const result = await this.#callRemotePeerVerified<ThreadSendResult>(hostId, "send", local);
+        return {
+          ...result,
+          hostId,
+          next: remoteNextHints(result.threadId, hostId),
+        };
       };
+      return local.interrupt
+        ? this.#watchService.holdNotifications(local.threadId, sendRemote, hostId)
+        : sendRemote();
     }
     const registration = await this.#registrationForThread(local.threadId);
-    if (!local.interrupt) return registration.send(local);
+    const send = sameSshHost ? { ...local, sourceHostId: hostId } : local;
+    if (!local.interrupt) return registration.send(send);
     // `interrupt` tells the registration this send may go ahead of queued follow-ups.
-    const send = { threadId: local.threadId, message: local.message, interrupt: true };
     return this.#watchService.holdNotifications(local.threadId, () =>
       interruptAndSend(registration, send),
     );
@@ -627,14 +751,19 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
     const authContext = getCallerAuthContext(input);
     const { hostId, callerThreadId, ...local } = input;
     if (isRemoteHostId(hostId)) {
-      const result = await this.#callRemotePeer<ThreadCancelResult>(
+      await this.#verifyRemoteCaller(authContext, callerThreadId, hostId);
+      return this.#watchService.cancel(
+        local.threadId,
+        async () => {
+          const result = await this.#callRemotePeerVerified<ThreadCancelResult>(
+            hostId,
+            "cancel",
+            local,
+          );
+          return { ...result, hostId };
+        },
         hostId,
-        "cancel",
-        local,
-        authContext,
-        callerThreadId,
       );
-      return { ...result, hostId };
     }
     return this.#watchService.cancel(local.threadId, async () =>
       (await this.#registrationForThread(local.threadId)).cancel(local),
@@ -649,30 +778,52 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
     return withRefs(snapshot, (await this.#refs?.get(snapshot.threadId)) ?? []);
   }
 
+  async #callerSshHost(caller: string, bound: boolean): Promise<string | undefined> {
+    const hosts = new Set<string>();
+    for (const registration of this.#registrations) {
+      const hostId = bound
+        ? registration.executionHostId?.(caller)
+        : registration.nativeExecutionHostId?.(caller);
+      if (isDesktopSshHostId(hostId) && (!bound || (await registration.ownsThread(caller))))
+        hosts.add(hostId);
+    }
+    return hosts.size === 1 ? [...hosts][0] : undefined;
+  }
+
+  async #callerRunsOnHost(
+    hostId: string,
+    callerThreadId: string | undefined,
+    authContext: DelegationCallerAuthContext | undefined,
+    requireAuthenticatedCaller = false,
+  ): Promise<boolean> {
+    const boundThreadId = authContext?.kind === "agent" ? authContext.boundThreadId : undefined;
+    const caller = boundThreadId || callerThreadId;
+    if (typeof caller !== "string" || !caller) return false;
+    const canUseNativeContext =
+      authContext?.kind === "agent" && !boundThreadId && isDesktopSshHostId(hostId);
+    const callers = await this.#matching(
+      (registration) =>
+        (canUseNativeContext && registration.nativeExecutionHostId?.(caller) === hostId) ||
+        ((!requireAuthenticatedCaller || !!boundThreadId) &&
+          registration.executionHostId?.(caller) === hostId &&
+          registration.ownsThread(caller)),
+    );
+    if (callers.length === 0) return false;
+    this.#selectExplicitThreadRegistration(
+      callers,
+      "Calling Thread has ambiguous execution Host context",
+    );
+    return true;
+  }
+
   async #read(input: ThreadReadInput): Promise<DelegationThreadSnapshot> {
     const authContext = getCallerAuthContext(input);
     const { callerThreadId, ...read } = input;
     if (isRemoteHostId(read.hostId)) {
-      const effectiveCallerForSameHost =
-        authContext?.kind === "agent" && authContext.boundThreadId
-          ? authContext.boundThreadId
-          : callerThreadId;
-      if (typeof effectiveCallerForSameHost === "string" && effectiveCallerForSameHost) {
-        const callers = await this.#matching(
-          (registration) =>
-            registration.executionHostId?.(effectiveCallerForSameHost) === read.hostId &&
-            registration.ownsThread(effectiveCallerForSameHost),
-        );
-        if (callers.length > 0) {
-          this.#selectExplicitThreadRegistration(
-            callers,
-            "Calling Thread has ambiguous execution Host context",
-          );
-          // The caller identifies the Host, but the target can belong to another session.
-          const { hostId, ...local } = read;
-          const snapshot = await (await this.#registrationForThread(local.threadId)).read(local);
-          return { ...snapshot, hostId };
-        }
+      if (await this.#callerRunsOnHost(read.hostId, callerThreadId, authContext)) {
+        const { hostId, ...local } = read;
+        const snapshot = await (await this.#registrationForThread(local.threadId)).read(local);
+        return { ...snapshot, hostId };
       }
       if (isRemotePeerHostId(read.hostId)) {
         const { hostId, ...remoteRead } = read;
@@ -803,19 +954,47 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
   }
 
   async watch(input: ThreadWatchInput) {
-    if (isRemoteHostId(input.hostId)) {
-      throw new DelegationControlError(
-        "UNSUPPORTED",
-        "Cross-host thread watch is not supported yet",
-      );
+    const authContext = getCallerAuthContext(input);
+    const { hostId, callerThreadId, ...rest } = input;
+    let notifyThreadId = rest.notifyThreadId;
+    if (typeof notifyThreadId === "string" && notifyThreadId.startsWith("thread://")) {
+      const parsed = parseThreadReferenceInput(notifyThreadId);
+      if (isRemoteHostId(parsed.hostId)) {
+        throw new DelegationControlError(
+          "UNSUPPORTED",
+          "Cross-host notify target is not supported; notify target must be a local Thread or local client",
+        );
+      }
+      notifyThreadId = parsed.threadId;
     }
-    const { hostId: localHostId, ...local } = input;
-    void localHostId;
-    return this.#watchService.watch(local);
+    if (isRemoteHostId(hostId)) {
+      if (!isRemotePeerHostId(hostId)) {
+        throw new DelegationControlError(
+          "UNSUPPORTED",
+          "Cross-host thread watch is only supported for paired remote-peer:<id> Hosts",
+        );
+      }
+      await this.#verifyRemoteCaller(authContext, callerThreadId, hostId);
+      return this.#watchService.watch({ ...rest, notifyThreadId, hostId });
+    }
+    return this.#watchService.watch({ ...rest, notifyThreadId });
   }
 
   async watches() {
     return this.#watchService.watches();
+  }
+
+  async mail(input: ThreadMailInput) {
+    const authContext = getCallerAuthContext(input);
+    const { callerThreadId, ...local } = input;
+    // The sender is only a label in the delivered Turn; Host-verified identity comes first.
+    const from =
+      authContext?.kind === "external-client"
+        ? clientOrigin(authContext.client)
+        : authContext?.kind === "agent" && authContext.boundThreadId
+          ? authContext.boundThreadId
+          : callerThreadId;
+    return this.#watchService.mail({ ...local, ...(from ? { from } : {}) });
   }
 
   /** Stops watching in this process; stored watches resume in the next Runtime. */
@@ -825,12 +1004,57 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
 
   async list(input: ThreadListInput): Promise<DelegationThreadListResult> {
     const authContext = getCallerAuthContext(input);
-    const { hostId, callerThreadId, client, ref, ...rest } = input;
+    const { hostId, callerThreadId, client, ref, cwdPrefix, ...rest } = input;
     if (client !== undefined && rest.parentThreadId)
       throw new DelegationControlError(
         "INVALID_ARGUMENT",
         "--client and --parent cannot be combined",
       );
+    if (cwdPrefix !== undefined) {
+      if (typeof cwdPrefix !== "string" || !path.isAbsolute(cwdPrefix))
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "--cwd-prefix must be an absolute path",
+        );
+      if (
+        rest.cwd !== undefined ||
+        rest.parentThreadId ||
+        client !== undefined ||
+        ref !== undefined ||
+        hostId !== undefined
+      )
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "--cwd-prefix cannot be combined with --cwd, --parent, --client, --ref or --host",
+        );
+      const normalizedPrefix = path.resolve(cwdPrefix);
+      const innerCursor =
+        rest.cursor !== undefined
+          ? decodeCwdPrefixCursor(rest.cursor, normalizedPrefix)
+          : undefined;
+      // Every workspace is listed so multi-source merges never spin on empty pages; each
+      // registration skips detail reads outside cwdPrefix, and Registry filters the page here.
+      const page = await this.#list({
+        ...rest,
+        cwdPrefix: normalizedPrefix,
+        ...(innerCursor !== undefined ? { cursor: innerCursor } : {}),
+      });
+      return {
+        nextCursor:
+          page.nextCursor === null
+            ? null
+            : encodeCwdPrefixCursor(normalizedPrefix, page.nextCursor),
+        threads: await this.#withRefs(
+          page.threads.filter((thread) => withinCwdPrefix(thread.cwd, normalizedPrefix)),
+        ),
+      };
+    }
+    if (rest.cursor !== undefined && isCwdPrefixCursor(rest.cursor)) {
+      throw new DelegationControlError(
+        "INVALID_ARGUMENT",
+        "List cursor does not match the current query",
+      );
+    }
     if (isRemoteHostId(hostId)) {
       const result = await this.#callRemotePeer<DelegationThreadListResult>(
         hostId,
@@ -857,14 +1081,15 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
     const page = await this.#list(
       client !== undefined ? { ...rest, parentThreadId: clientOrigin(client) } : rest,
     );
-    if (!this.#refs) return page;
+    return { ...page, threads: await this.#withRefs(page.threads) };
+  }
+
+  async #withRefs(threads: DelegationThreadListItem[]): Promise<DelegationThreadListItem[]> {
     const refs = this.#refs;
-    return {
-      ...page,
-      threads: await Promise.all(
-        page.threads.map(async (thread) => withRefs(thread, await refs.get(thread.threadId))),
-      ),
-    };
+    if (!refs) return threads;
+    return Promise.all(
+      threads.map(async (thread) => withRefs(thread, await refs.get(thread.threadId))),
+    );
   }
 
   /** Threads carrying a reference, newest first; each row is read from its owning session. */

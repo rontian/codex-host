@@ -33,10 +33,6 @@ interface ChatScrollState extends ChatReadingState {
   readonly revealResponseAnnotation: (annotation: DraftResponseAnnotation) => void;
   readonly loadEarlier: ChatNavigation["loadEarlier"];
   readonly returnToBottom: () => void;
-  /** Re-align to the tail floor when a layout transition clamps `scrollTop` during tail-follow. */
-  readonly reconcileTail: () => void;
-  /** Shift scroll attribution baseline after programmatic virtualization scroll compensation. */
-  readonly adjustBaseline: (delta: number) => void;
 }
 
 /**
@@ -100,7 +96,12 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       (current.submissionId !== null &&
         current.submissionId !== previous?.submissionId &&
         current.submissionId !== previous?.steeringId);
-    if (reading.pending && !ownInput) return;
+    const historyPrepended =
+      previous !== null &&
+      current.firstSeq !== null &&
+      previous.firstSeq !== null &&
+      current.firstSeq < previous.firstSeq;
+    if (reading.pending && !ownInput && !historyPrepended) return;
     content.current.applied = current;
     if (current.displayReady && !content.current.opened) {
       content.current.opened = true;
@@ -113,7 +114,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       reading.followTail();
       return;
     }
-    if (navigation.contentCommitted()) {
+    if (navigation.contentCommitted(historyPrepended)) {
       navigation.reconcile();
       return;
     }
@@ -213,15 +214,6 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     navigation.cancel();
     reading.followTail();
   }, [navigation, reading]);
-  const reconcileTail = useCallback(() => {
-    if (reading.followingTail && !reading.pending) reading.followTail();
-  }, [reading]);
-  const adjustBaseline = useCallback(
-    (delta: number) => {
-      viewport.shiftObservation(delta);
-    },
-    [viewport],
-  );
   const revealResponseAnnotation = useCallback(
     (annotation: DraftResponseAnnotation): void => {
       navigation.cancel();
@@ -242,7 +234,5 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     revealResponseAnnotation,
     loadEarlier: navigation.loadEarlier,
     returnToBottom,
-    reconcileTail,
-    adjustBaseline,
   };
 }

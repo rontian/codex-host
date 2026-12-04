@@ -3,6 +3,7 @@
  * workspace scope filter. Keeps storage parsing defensive and preserves saved
  * per-host workspace subsets when a remote host disconnects or disappears.
  */
+import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import type { WorkspaceView } from "@deepseek-ai/dsh-api-workspace-controller/client";
 
 export const HOST_SCOPE_FILTER_STORAGE_KEY = "codexhost.sidebar.hostScopeFilter.v1";
@@ -62,6 +63,21 @@ export const DEFAULT_HOST_SCOPE_FILTER_STATE: HostScopeFilterState = {
 /** Whether any workspace belongs to a remote host. */
 export function hasRemoteWorkspaces(workspaces: readonly WorkspaceView[]): boolean {
   return workspaces.some((workspace) => workspace.remote !== undefined);
+}
+
+/**
+ * Whether a workspace or derived group is the synthetic per-host fallback bucket
+ * for remote sessions outside any registered remote project (or a host placeholder
+ * when a remote host has zero projects).
+ */
+export function isRemoteFallbackWorkspace(workspace: {
+  readonly remote?: unknown;
+  readonly path?: string | undefined;
+  readonly cwd?: string | undefined;
+}): boolean {
+  if (workspace.remote === undefined) return false;
+  const dir = workspace.path ?? workspace.cwd;
+  return dir === undefined || dir.trim() === "";
 }
 
 /** Whether any workspace belongs to a peer-hub remote host (`remote-peer:*`). */
@@ -244,16 +260,47 @@ function sessionIdOf(session: SessionFilterInput): string {
   return typeof session === "string" ? session : session.id;
 }
 
-function isRemoteSession(session: SessionFilterInput): boolean {
-  if (typeof session === "string") return false;
-  return (session.remote ?? session.projectionValues?.remoteHost ?? null) !== null;
+function sessionHostKey(session: SessionFilterInput): string {
+  if (typeof session === "string") return "local";
+  return session.remote?.hostId ?? session.projectionValues?.remoteHost?.hostId ?? "local";
+}
+
+/**
+ * Whether ungrouped local sessions are included under the active host scope.
+ * Gates local-only projectless session creation in Recents.
+ */
+export function hostScopeIncludesUngroupedLocal(
+  state: HostScopeFilterState,
+  workspaces: readonly WorkspaceView[],
+): boolean {
+  if (!hasRemoteWorkspaces(workspaces)) return true;
+  const effective = reconcileHostScopeFilter(state, workspaces);
+  const localIncluded = effective.selectedHost === "all" || effective.selectedHost === "local";
+  return localIncluded && effective.perHost["local"]?.mode !== "selected";
+}
+
+/**
+ * Whether local catalog pagination (`list.hasMore` / `list.loading`) can still
+ * yield sessions within the active host & workspace scope.
+ */
+export function hostScopeIncludesLocalSessions(
+  state: HostScopeFilterState,
+  workspaces: readonly WorkspaceView[],
+  visibleWorkspaces: readonly WorkspaceView[] = filterWorkspacesByHostScope(workspaces, state),
+): boolean {
+  if (!hasRemoteWorkspaces(workspaces)) return true;
+  const effective = reconcileHostScopeFilter(state, workspaces);
+  const localIncluded = effective.selectedHost === "all" || effective.selectedHost === "local";
+  if (!localIncluded) return false;
+  if (effective.perHost["local"]?.mode !== "selected") return true;
+  return visibleWorkspaces.some((workspace) => workspace.remote === undefined);
 }
 
 /**
  * Filter flat-list sessions by the active host & workspace scope:
  * - Unfiltered: returns all sessions unchanged.
  * - Filtered: keeps sessions belonging to the visible workspaces, plus
- *   ungrouped local sessions only when `"local"` is included and in `mode: "all"`.
+ *   ungrouped sessions of any included host that is in `mode: "all"`.
  *   When `rootOf` is provided, non-root delegation descendants follow their top-level
  *   root's host & workspace visibility so filtered trees stay intact.
  */
@@ -280,17 +327,81 @@ export function filterSessionsByHostScope<T extends SessionFilterInput>(
     }
   }
 
-  const localIncluded = effective.selectedHost === "all" || effective.selectedHost === "local";
-  const includeUngroupedLocal = localIncluded && effective.perHost["local"]?.mode !== "selected";
-
   return sessions.filter((session) => {
     const id = sessionIdOf(session);
     const targetId = rootOf?.get(id) ?? id;
     if (visibleWorkspaceSessionIds.has(targetId)) return true;
     if (!allWorkspaceSessionIds.has(targetId)) {
-      return !isRemoteSession(session) && includeUngroupedLocal;
+      const hostKey = sessionHostKey(session);
+      const hostIncluded = effective.selectedHost === "all" || effective.selectedHost === hostKey;
+      return hostIncluded && effective.perHost[hostKey]?.mode !== "selected";
     }
     return false;
+  });
+}
+
+/**
+ * Hide custom Thread sections that have no visible rows under the active host
+ * & workspace scope. Sections normally stay rendered while empty so they keep
+ * accepting drag-in drops, but that exemption must not apply once the scope is
+ * actually narrowed: pointing at a remote host, or trimming a host's workspace
+ * subset (`mode: "selected"`). Un-narrowed scopes — `all` without any per-host
+ * subset, and `local` without a local subset — keep every section rendered so
+ * freshly created sections stay manageable. Sections that contain visible
+ * Workspaces (via `workspaceIds`) stay rendered too, matching how the sidebar
+ * keeps their Workspace rows under the section.
+ */
+export function filterThreadSectionsByHostScope<
+  T extends {
+    readonly id: string;
+    readonly threadIds: readonly SessionId[];
+    readonly workspaceIds?: readonly string[];
+  },
+>(
+  sections: readonly T[],
+  state: HostScopeFilterState,
+  workspaces: readonly WorkspaceView[],
+  visibleSessionIds: ReadonlySet<SessionId> | null,
+  options?: {
+    readonly pinnedSessionIds?: ReadonlySet<SessionId>;
+    readonly archivedSessionIds?: ReadonlySet<SessionId>;
+    readonly archivedFilter?: "default" | "show" | "only";
+    /** Workspaces visible under the active scope (from `filterWorkspacesByHostScope`). */
+    readonly visibleWorkspaceIds?: ReadonlySet<string>;
+  },
+): T[] {
+  const effective = reconcileHostScopeFilter(state, workspaces);
+  if (visibleSessionIds === null) return [...sections];
+  const narrowed =
+    effective.selectedHost !== "all" && effective.selectedHost !== "local"
+      ? true
+      : effective.selectedHost === "local"
+        ? effective.perHost["local"]?.mode === "selected"
+        : deriveAvailableHosts(workspaces).some(
+            (host) => effective.perHost[host.key]?.mode === "selected",
+          );
+  if (!narrowed) return [...sections];
+  const pinned = options?.pinnedSessionIds;
+  const archived = options?.archivedSessionIds;
+  const archivedFilter = options?.archivedFilter;
+  const visibleWorkspaces = options?.visibleWorkspaceIds;
+  return sections.filter((section) => {
+    if (
+      visibleWorkspaces !== undefined &&
+      (section.workspaceIds ?? []).some((id) => visibleWorkspaces.has(id))
+    ) {
+      return true;
+    }
+    return section.threadIds.some((id) => {
+      if (!visibleSessionIds.has(id)) return false;
+      const isArchived = archived?.has(id) === true;
+      // Mirrors `nativeSectionLayout`: archived sessions stay section rows when
+      // the archived filter shows them (pinned-archived nodes are unpinned in
+      // `tree.ts`), while unarchived pinned rows lead the Pinned section instead.
+      if (isArchived) return archivedFilter === "show" || archivedFilter === "only";
+      if (pinned?.has(id) === true) return false;
+      return true;
+    });
   });
 }
 

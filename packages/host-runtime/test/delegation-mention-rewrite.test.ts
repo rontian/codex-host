@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  attachDelegationSkillInput,
+  extractThreadReferencesFromInput,
   rewriteDelegationMentionInput,
   rewriteDelegationMentionText,
 } from "../src/delegation-mention-rewrite.js";
@@ -38,6 +40,32 @@ describe("delegation mention rewrite", () => {
     expect((rewritten?.[0] as { text: string }).text).toMatch(
       /^@Claude Code\n\n\[codexhost delegation\]/u,
     );
+  });
+
+  it("appends one ordered hint for multiple Roles, including a deleted Role", () => {
+    const research = "[@调研员](subagent://codexhost-role/researcher)";
+    const review = "[@审查官](subagent://codexhost-role/reviewer)";
+    const resolver = (slug: string) =>
+      slug === "researcher" ? "Verify primary sources" : undefined;
+    const first = `First ask ${research}.`;
+    const second = `Then ${review}, using ${research}'s results.`;
+    const rewritten = rewriteDelegationMentionInput(
+      [
+        { type: "text", text: first },
+        { type: "text", text: second },
+      ],
+      skill,
+      resolver,
+    );
+    expect(rewritten?.[0]).toMatchObject({ text: "First ask @调研员." });
+    const body = (rewritten?.[1] as { text: string }).text;
+    expect(body).toContain("Then @审查官, using @调研员's results.");
+    expect(body).toContain("Role `researcher`: Verify primary sources");
+    expect(body).toContain("Role `reviewer`");
+    expect(body).toContain("`delegate start --role researcher`, `delegate start --role reviewer`");
+    expect(body.match(/\[codexhost delegation\]/gu)).toHaveLength(1);
+    expect(body).toContain("respecting the user's requested order and dependencies");
+    expect(rewritten?.[2]).toEqual({ type: "skill", ...skill });
   });
 
   it("does not attach the Skill twice", () => {
@@ -99,5 +127,73 @@ describe("delegation mention rewrite", () => {
       "@Mac Studio · Claude Code (remote Host `remote-peer:peer-studio`, Harness `claude-code`)",
     );
     expect(mixedBody).toContain("For local targets, run `delegate start --harness <id>`.");
+  });
+
+  it("extracts thread:// references from text and mention items while ignoring malformed links", () => {
+    expect(
+      extractThreadReferencesFromInput([
+        {
+          type: "text",
+          text:
+            "Check [@A](thread://ext-1), thread://ext-2?hostId=remote-ssh-discovered%3Aubuntu., " +
+            "[@B](<thread://ext-3?hostId=local>), https://example.com/thread://ignored, " +
+            "thread://bad/path, thread://bad?hostId=%ZZ, thread://bad?hostId=a&extra=b",
+        },
+        {
+          type: "mention",
+          name: "A",
+          path: "thread://ext-1",
+        },
+        {
+          type: "mention",
+          name: "MentionOnly",
+          path: "thread://ext-4?hostId=remote-ssh-discovered%3Amac",
+        },
+        {
+          type: "mention",
+          name: "File",
+          path: "/tmp/file.ts",
+        },
+      ]),
+    ).toEqual([
+      { threadId: "ext-1" },
+      { threadId: "ext-2", hostId: "remote-ssh-discovered:ubuntu" },
+      { threadId: "ext-3", hostId: "local" },
+      { threadId: "ext-4", hostId: "remote-ssh-discovered:mac" },
+    ]);
+  });
+
+  it("trims trailing prose punctuation on bare thread:// URIs while preserving Markdown link targets verbatim", () => {
+    expect(
+      extractThreadReferencesFromInput([
+        {
+          type: "text",
+          text:
+            "See thread://bare-bang! Did you read thread://bare-question? " +
+            "Context: thread://bare-colon: And thread://bare-ssh?hostId=remote-ssh-discovered%3Aubuntu! " +
+            "Keep [Dot](thread://markdown.dot.) and [@Angle](<thread://markdown.angle.?hostId=local>).",
+        },
+      ]),
+    ).toEqual([
+      { threadId: "bare-bang" },
+      { threadId: "bare-question" },
+      { threadId: "bare-colon" },
+      { threadId: "bare-ssh", hostId: "remote-ssh-discovered:ubuntu" },
+      { threadId: "markdown.dot." },
+      { threadId: "markdown.angle.", hostId: "local" },
+    ]);
+  });
+
+  it("attaches the delegation Skill without altering existing items and avoids duplicates", () => {
+    const input = [
+      { type: "text", text: "See [@A](thread://ext-1)" },
+      { type: "mention", name: "A", path: "thread://ext-1" },
+    ];
+    expect(attachDelegationSkillInput(input, skill)).toEqual([
+      ...input,
+      { type: "skill", ...skill },
+    ]);
+    expect(attachDelegationSkillInput(input, null)).toBeNull();
+    expect(attachDelegationSkillInput([...input, { type: "skill", ...skill }], skill)).toBeNull();
   });
 });

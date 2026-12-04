@@ -1,6 +1,9 @@
 import {
+  HOST_EXTENSIONS_RPC,
   harnessIdSchema,
   hostThreadIdSchema,
+  threadHandoffMetadataSchema,
+  threadTreeSnapshotSchema,
   threadTreeWatchResultSchema,
   THREAD_TREE_WATCH_METHOD,
   THREAD_TREE_SNAPSHOT_METHOD,
@@ -76,7 +79,7 @@ it("publishes full snapshots for delegation, Turn, multi-select and pin changes"
     "official-child": { type: "active", activeFlags: ["waitingOnUserInput"] },
   });
   const addChild = async (id: string) => {
-    await fixture.mappingStore.createDelegation({
+    const record = await fixture.mappingStore.createDelegation({
       delegationId: hostThreadIdSchema.parse(`delegation-${id}`),
       parentHostThreadId: hostThreadIdSchema.parse("parent"),
       childHostThreadId: hostThreadIdSchema.parse(id),
@@ -85,14 +88,16 @@ it("publishes full snapshots for delegation, Turn, multi-select and pin changes"
       taskDigest: "a".repeat(64),
     });
     fixture.host.clientEvents.changed(id, "codexhost/thread/tree/changed");
+    return Date.parse(record.createdAt);
   };
-  await addChild(child);
+  const childCreatedAtMs = await addChild(child);
   writeRequest(fixture.desktopInput, { id: 930, method: THREAD_TREE_WATCH_METHOD, params: {} });
   const initial = threadTreeWatchResultSchema.parse(
     (await fixture.collector.waitFor((m) => m.id === 930)).result,
   );
   expect(initial.snapshot).toMatchObject({
     parents: { [child]: "parent" },
+    delegations: { [child]: { createdAtMs: childCreatedAtMs } },
     nodes: { [child]: { status: "idle" }, parent: { status: "unknown", harnessId: "codex" } },
   });
   let revision = initial.snapshot.revision;
@@ -106,7 +111,11 @@ it("publishes full snapshots for delegation, Turn, multi-select and pin changes"
         check(result.snapshot)
       );
     }, 1000);
-    revision = threadTreeWatchResultSchema.parse(update.params).snapshot.revision;
+    const { snapshot } = threadTreeWatchResultSchema.parse(update.params);
+    revision = snapshot.revision;
+    if (Object.hasOwn(snapshot.parents, child)) {
+      expect(snapshot.delegations).toHaveProperty([child, "createdAtMs"], childCreatedAtMs);
+    }
   }
   await addChild("official-child");
   await next(
@@ -143,7 +152,10 @@ it("publishes full snapshots for delegation, Turn, multi-select and pin changes"
     threadId: child,
     pinned: true,
   });
-  await next((snapshot) => !Object.hasOwn(snapshot.parents, child));
+  await next(
+    (snapshot) =>
+      !Object.hasOwn(snapshot.parents, child) && !Object.hasOwn(snapshot.delegations ?? {}, child),
+  );
   expect(
     native.mock.calls.filter(
       ([method, params]) => method === "thread/read" && params.threadId === "parent",
@@ -444,4 +456,45 @@ it("keeps an official Thread's Delegations when its deletion fails", async () =>
       ({ childHostThreadId }) => childHostThreadId,
     ),
   ).toEqual(expect.arrayContaining(["official-child", "grandchild"]));
+});
+
+it("serves handoffs and nodes through codexhost/extensions/threadTree for Web extensions", async () => {
+  const fixture = createFixture();
+  cleanup.push(() => stopFixture(fixture));
+  const target = await startPiThread(fixture);
+  const source = hostThreadIdSchema.parse("official-handoff-source");
+  nativePins([], { [source]: { type: "idle" } });
+
+  await fixture.mappingStore.saveThreadHandoff(
+    hostThreadIdSchema.parse(target),
+    threadHandoffMetadataSchema.parse({
+      sourceThreadId: source,
+      sourceHarnessId: harnessIdSchema.parse("codex"),
+      targetHarnessId: harnessIdSchema.parse("pi"),
+      totalTurns: 2,
+      boundaryTurnNumber: 2,
+      includedTurnNumbers: [1, 2],
+      omittedTurns: 0,
+      preview: "handoff summary",
+      createdAtMs: 1_764_300_000_000,
+    }),
+  );
+
+  const reply = await fixture.host.handleClientRequest(HOST_EXTENSIONS_RPC.threadTree, {});
+  expect("result" in reply).toBe(true);
+  if (!("result" in reply)) return;
+  const snapshot = threadTreeSnapshotSchema.parse(reply.result);
+  expect(snapshot.handoffs).toEqual({
+    [target]: { sourceThreadId: source, createdAtMs: 1_764_300_000_000 },
+  });
+  expect(snapshot.nodes[hostThreadIdSchema.parse(target)]).toMatchObject({
+    harnessId: "pi",
+    status: "idle",
+    archived: false,
+  });
+  expect(snapshot.nodes[source]).toMatchObject({
+    harnessId: "codex",
+    status: "idle",
+    archived: false,
+  });
 });

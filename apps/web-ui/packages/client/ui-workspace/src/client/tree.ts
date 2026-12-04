@@ -140,7 +140,11 @@ export interface SearchResultSet {
 /** Viewing state consumed by the derivation. */
 export interface TreeView {
   expandedGroups: readonly string[];
-  /** Omit active pins when a separate Pinned section renders them. Membership is unchanged. */
+  /**
+   * Omit active pins from Workspace groups and sectioned rows everywhere when
+   * dedicated sections render them; Recents keeps pinned rows in recency order.
+   * Membership is unchanged.
+   */
   excludePinned?: boolean;
 }
 
@@ -351,8 +355,8 @@ function buildGroup(
 
 /**
  * Group Sessions by Workspace: one group per caller-ordered entity, with
- * members resolved from caller-ordered sessionIds. Recents follows with all
- * visible Sessions, newest first, independently of Workspace membership.
+ * members resolved from caller-ordered sessionIds. Recents follows the general
+ * catalog, newest first.
  */
 function groupByWorkspace(
   list: SessionListState,
@@ -360,6 +364,8 @@ function groupByWorkspace(
   archived: ReadonlySet<SessionId>,
   archivedFilter: ArchivedFilter,
 ): Group[] {
+  const workspaceOnly = new Set(list.workspaceOnlyIds);
+  const workspaceHistoryMembers = new Set<SessionId>();
   const groups: Group[] = [];
   for (const workspace of workspaces) {
     const members: SessionSummary[] = [];
@@ -368,6 +374,7 @@ function groupByWorkspace(
       if (summary === undefined) continue; // account may lead the list pull; the row appears when the summary lands
       if (!sessionVisible(summary, archived, archivedFilter)) continue;
       members.push(summary);
+      if (workspaceOnly.has(id)) workspaceHistoryMembers.add(id);
     }
     // The archived-only view lists archives, not the Workspace inventory, so
     // a Workspace without archived Sessions contributes no group.
@@ -384,7 +391,10 @@ function groupByWorkspace(
       ),
     );
   }
-  const recent = orderByRecency(list.ids, list.byId)
+  const recent = orderByRecency(
+    list.ids.filter((id) => !workspaceHistoryMembers.has(id)),
+    list.byId,
+  )
     .map((id) => list.byId[id])
     .filter(
       (s): s is SessionSummary => s !== undefined && sessionVisible(s, archived, archivedFilter),
@@ -545,14 +555,16 @@ export function deriveGroups(
   const groups: GroupNode[] = [];
   for (const g of groupByWorkspace(list, workspaces, archived, rowState.archivedFilter)) {
     const expanded = expandedGroups.has(g.key);
+    const isRecent = g.key === UNGROUPED_KEY;
     const members = g.sessions.flatMap((session) => {
       const root = roots.get(session.id);
       return root === undefined ||
-        (view.excludePinned && (root.pinned || rowState.sectionedSessionIds?.has(root.id)))
+        (view.excludePinned &&
+          ((!isRecent && root.pinned) || rowState.sectionedSessionIds?.has(root.id)))
         ? []
         : [root];
     });
-    if (g.key === UNGROUPED_KEY)
+    if (isRecent)
       members.sort(
         (a, b) =>
           (b.tree?.updatedAt ?? b.updatedAt) - (a.tree?.updatedAt ?? a.updatedAt) ||
@@ -583,7 +595,11 @@ export function deriveGroups(
           node.id === current ||
           (current !== undefined && node.tree?.descendantIds.includes(current)),
       ),
-      sessions: expanded ? sectionMembers(members, pinned, archived) : [],
+      sessions: expanded
+        ? isRecent && view.excludePinned
+          ? members
+          : sectionMembers(members, pinned, archived)
+        : [],
     });
   }
   return groups;
@@ -625,13 +641,15 @@ export function visibleSessionIds(
 }
 
 /**
- * Derive flat rows from the browser's complete ordered Session ids, with
- * pinned rows fronted ahead of the supplied order.
+ * Derive flat rows from the browser's complete ordered Session ids, optionally
+ * fronting pinned rows ahead of the supplied order.
  * @param list - sessions list snapshot used to select the ids.
  * @param sessionIds - complete account members in the selected order, including hidden archives.
  * @param rowState - registry-global pin and archive sets plus the archived filter.
  * @param statuses - unified UI status by Session.
- * @returns flat rows in sectioned order with current status indicators.
+ * @param precomputedRoots - optional precomputed display-tree root map.
+ * @param options - pass `floatPinned: false` to keep supplied order when a dedicated Pinned section renders pins.
+ * @returns flat rows in the selected order with current status indicators.
  */
 export function deriveFlat(
   list: SessionListState,
@@ -639,6 +657,7 @@ export function deriveFlat(
   rowState: SessionRowState,
   statuses: SessionStatuses,
   precomputedRoots?: ReadonlyMap<SessionId, SessionNode>,
+  options?: { readonly floatPinned?: boolean },
 ): SessionNode[] {
   if (sessionIds.length === 0) return [];
   const archived = new Set(rowState.archivedSessionIds);
@@ -650,7 +669,7 @@ export function deriveFlat(
     const node = roots.get(id);
     return node === undefined ? [] : [node];
   });
-  return sectionMembers(members, pinned, archived);
+  return options?.floatPinned === false ? members : sectionMembers(members, pinned, archived);
 }
 
 /**

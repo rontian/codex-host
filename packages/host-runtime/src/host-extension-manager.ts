@@ -3,10 +3,13 @@ import { pathToFileURL } from "node:url";
 import { ExtensionBackendProcess } from "@codexhost/extension-backend";
 import {
   discoverHostExtensions,
+  fetchCachedCatalogIcon,
+  fetchCachedCatalogScreenshot,
   fetchHostExtensionCatalog,
   hostExtensionDataDirectory,
   HostExtensionInstallConflict,
   HostExtensionRevisionConflict,
+  markDefaultHostExtensionSeeded,
   migrateLegacyDesktopExtensionsOnce,
   prepareHostExtension,
   readHostExtension,
@@ -14,6 +17,7 @@ import {
   readHostExtensionBackend,
   readHostExtensionConfiguration,
   readHostExtensionSettings,
+  readSeededDefaultHostExtensions,
   reportHostExtensionInstall,
   resolveHostExtensionStatsUrl,
   rollbackHostExtension,
@@ -24,14 +28,36 @@ import {
 } from "@codexhost/harness-plugin-files";
 import {
   jsonObjectSchema,
+  resolveDesktopExtensionSlots,
   type ExtensionActivitySnapshot,
   type ExtensionHarnessPresentation,
   type HostExtensionListItem,
   type HostExtensionsRpcParams,
   type HostExtensionsRpcResult,
+  type ThreadTreeSnapshot,
   type HOST_EXTENSIONS_RPC as RPC,
 } from "@codexhost/shared-contracts";
 import { errorMessage } from "./desktop-rpc.js";
+
+export interface DefaultDesktopCatalogExtension {
+  readonly id: string;
+  readonly version: string;
+  readonly sha256: string;
+  readonly downloadUrl: string;
+}
+
+/** Audited, pinned default Desktop extension seeds so unreviewed upstream releases are never auto-installed. */
+export const DEFAULT_DESKTOP_CATALOG_EXTENSIONS: readonly DefaultDesktopCatalogExtension[] =
+  Object.freeze([
+    Object.freeze({
+      id: "sidebar-thread-tree-lite",
+      version: "0.1.0",
+      sha256: "f031896b48dc1f67971df426a5ae9a3f68d9ce42b590b4710351b53e347da97e",
+      downloadUrl:
+        "https://github.com/BytePioneer-AI/codexhost-ext-sidebar-thread-tree-lite/releases/download/v0.1.0/sidebar-thread-tree-lite.zip",
+    }),
+  ]);
+const DISABLE_DEFAULT_EXTENSIONS_ENV = "CODEXHOST_DISABLE_DEFAULT_EXTENSIONS";
 
 type Valid = Extract<HostExtensionListItem, { state: "valid" }>;
 type Instance = {
@@ -72,6 +98,12 @@ export class HostExtensionManager {
   readonly #activityConsumers = new Set<Instance>();
   readonly #closeController = new AbortController();
   readonly #inFlightOperations = new Set<Promise<unknown>>();
+  readonly #userTouchedIds = new Set<string>();
+  readonly #defaultSeedIds = new Set<string>(
+    DEFAULT_DESKTOP_CATALOG_EXTENSIONS.map(({ id }) => id),
+  );
+  #userRecovered = false;
+  #defaultSeedTask: Promise<void> | undefined;
   #queue = Promise.resolve();
   // Backend activation/disposal can wait for settings IPC. Do not make IPC wait
   // on the lifecycle queue (or hold the lifecycle queue while invoking handlers).
@@ -88,6 +120,7 @@ export class HostExtensionManager {
       readActivity?(): Promise<ExtensionActivitySnapshot>;
       releaseActivity?(): void;
       describeHarness?(id: string): Promise<ExtensionHarnessPresentation | null>;
+      readThreadTree?(): Promise<ThreadTreeSnapshot>;
       desktopShell?: string | undefined;
     } = {},
   ) {}
@@ -122,9 +155,43 @@ export class HostExtensionManager {
     return this.#closing;
   }
 
+  seedDefaultDesktopExtensions(
+    seeds: readonly DefaultDesktopCatalogExtension[] = DEFAULT_DESKTOP_CATALOG_EXTENSIONS,
+    environment: NodeJS.ProcessEnv = process.env,
+  ): Promise<void> {
+    if (
+      this.#closing ||
+      seeds.length === 0 ||
+      (environment[DISABLE_DEFAULT_EXTENSIONS_ENV] ??
+        process.env[DISABLE_DEFAULT_EXTENSIONS_ENV]) === "1"
+    ) {
+      return Promise.resolve();
+    }
+    for (const { id } of seeds) this.#defaultSeedIds.add(id);
+    return (this.#defaultSeedTask ??= this.#trackInFlight(async () => {
+      try {
+        await this.start();
+        if (this.#closing) return;
+        for (const seed of seeds) {
+          if (this.#closing) return;
+          await this.#seedDefaultDesktopExtension(seed, environment);
+        }
+      } catch (error) {
+        if (!this.#closing && !this.#closeController.signal.aborted) {
+          this.diagnose(
+            `Default Desktop extension seeding failed: ${formatDiagnosticError(error)}`,
+          );
+        }
+      }
+    }));
+  }
+
   list(): Promise<HostExtensionsRpcResult<typeof RPC.list>> {
     return this.#run(async () => {
-      const { extensions, configuration, diagnostics } = await discoverHostExtensions(this.dataDir);
+      const { extensions, configuration, diagnostics } = await discoverHostExtensions(
+        this.dataDir,
+        { includeScreenshots: false },
+      );
       return {
         revision: this.#revision,
         configuration,
@@ -188,7 +255,54 @@ export class HostExtensionManager {
   }
 
   catalog(input: HostExtensionsRpcParams<typeof RPC.catalog>) {
-    return fetchHostExtensionCatalog(input);
+    const forceRefresh = input.forceRefresh ?? false;
+    return fetchHostExtensionCatalog({
+      dataDir: this.dataDir,
+      forceRefresh,
+      staleWhileRevalidate: input.staleWhileRevalidate ?? !forceRefresh,
+      fallbackToCache: true,
+    });
+  }
+
+  async catalogIcon(
+    input: HostExtensionsRpcParams<typeof RPC.catalogIcon>,
+  ): Promise<HostExtensionsRpcResult<typeof RPC.catalogIcon>> {
+    const catalog = await fetchHostExtensionCatalog({
+      dataDir: this.dataDir,
+      staleWhileRevalidate: true,
+      fallbackToCache: true,
+    });
+    const entry = catalog.extensions.find((item) => item.id === input.id);
+    if (!entry?.icon) {
+      throw new Error("Extension icon is not available");
+    }
+    const { mimeType, bytes } = await fetchCachedCatalogIcon({
+      dataDir: this.dataDir,
+      iconUrl: entry.icon,
+      signal: this.#closeController.signal,
+    });
+    return { mimeType, base64: bytes.toString("base64") };
+  }
+
+  async catalogScreenshot(
+    input: HostExtensionsRpcParams<typeof RPC.catalogScreenshot>,
+  ): Promise<HostExtensionsRpcResult<typeof RPC.catalogScreenshot>> {
+    const catalog = await fetchHostExtensionCatalog({
+      dataDir: this.dataDir,
+      staleWhileRevalidate: true,
+      fallbackToCache: true,
+    });
+    const entry = catalog.extensions.find((item) => item.id === input.id);
+    const screenshotUrl = entry?.screenshots?.[input.index];
+    if (!screenshotUrl) {
+      throw new Error("Extension screenshot is not available");
+    }
+    const { mimeType, bytes } = await fetchCachedCatalogScreenshot({
+      dataDir: this.dataDir,
+      screenshotUrl,
+      signal: this.#closeController.signal,
+    });
+    return { mimeType, base64: bytes.toString("base64") };
   }
 
   install({ source }: HostExtensionsRpcParams<typeof RPC.install>) {
@@ -203,10 +317,42 @@ export class HostExtensionManager {
       try {
         const installed = await this.#run(async () => {
           const committed = await staged.commit({ expectedDigest: null });
-          // An enabled ID can survive a damaged/missing install; honor the selection.
+          this.#userTouchedIds.add(committed.id);
           try {
-            if ((await readHostExtensionConfiguration(this.dataDir)).enabled.includes(committed.id))
+            const alreadyEnabled = (
+              await readHostExtensionConfiguration(this.dataDir)
+            ).enabled.includes(committed.id);
+            if (committed.replaced) {
+              // Overwrite reinstall preserves the user's enabled/disabled choice.
+              await this.#stop(committed.id);
+              if (alreadyEnabled) await this.#startBackend(committed);
+            } else if (alreadyEnabled) {
+              // An enabled ID can survive a damaged/missing install; honor the selection.
+              await this.#stop(committed.id);
               await this.#startBackend(committed);
+            } else {
+              const conflictWith = await this.#findDesktopSlotConflict(committed);
+              if (conflictWith !== undefined) {
+                this.diagnose(
+                  `Host extension ${committed.id} was installed without enabling due to Desktop slot conflict with ${conflictWith}`,
+                );
+              } else {
+                await updateHostExtensionConfiguration(this.dataDir, {
+                  action: "enable",
+                  id: committed.id,
+                });
+                if (!(await this.#startBackend(committed))) {
+                  this.diagnose(
+                    `Host extension ${committed.id} backend failed to start after install; reverting to disabled`,
+                  );
+                  await this.#stop(committed.id);
+                  await updateHostExtensionConfiguration(this.dataDir, {
+                    action: "disable",
+                    id: committed.id,
+                  });
+                }
+              }
+            }
           } finally {
             this.#publish();
           }
@@ -313,9 +459,17 @@ export class HostExtensionManager {
         if (change.action === "enable" && !enabledEntry)
           throw new Error("Extension is not installed or is invalid");
         const configuration = await updateHostExtensionConfiguration(this.dataDir, change);
-        if (change.action === "disableAll") await this.#stopAll();
-        else if (change.action === "disable") await this.#stop(change.id);
-        else if (enabledEntry) {
+        if (change.action === "disableAll") {
+          this.#userRecovered = true;
+          await this.#stopAll();
+          for (const defaultId of this.#defaultSeedIds) {
+            await markDefaultHostExtensionSeeded(this.dataDir, defaultId);
+          }
+        } else if (change.action === "disable") {
+          this.#userTouchedIds.add(change.id);
+          await this.#stop(change.id);
+        } else if (enabledEntry) {
+          this.#userTouchedIds.add(change.id);
           if (this.#instances.get(change.id)?.state === "failed") await this.#stop(change.id);
           await this.#startBackend(enabledEntry);
         }
@@ -338,8 +492,13 @@ export class HostExtensionManager {
       )
         throw new HostExtensionInstallConflict("Extension activation changed");
       await this.#stop(id);
+      this.#userTouchedIds.add(id);
       try {
-        return { id, removed: await uninstallHostExtension({ dataDir: this.dataDir, ...input }) };
+        const removed = await uninstallHostExtension({ dataDir: this.dataDir, ...input });
+        if (removed && this.#defaultSeedIds.has(id)) {
+          await markDefaultHostExtensionSeeded(this.dataDir, id);
+        }
+        return { id, removed };
       } catch (error) {
         const { installations, configuration } = await discoverHostExtensions(this.dataDir);
         const installed = installations.find((entry) => entry.id === id);
@@ -393,6 +552,112 @@ export class HostExtensionManager {
       return { pending: instance.process.invoke(input.method, input.params) };
     });
     return pending;
+  }
+
+  async threadTree(): Promise<ThreadTreeSnapshot> {
+    this.#assertOpen();
+    if (!this.services.readThreadTree) {
+      return { revision: 0, parents: {}, handoffs: {}, nodes: {}, truncated: false };
+    }
+    return this.services.readThreadTree();
+  }
+
+  async #seedDefaultDesktopExtension(
+    seed: DefaultDesktopCatalogExtension,
+    environment: NodeJS.ProcessEnv,
+  ): Promise<void> {
+    const { id } = seed;
+    try {
+      const shouldPrepare = await this.#run(async () => {
+        const seeded = await readSeededDefaultHostExtensions(this.dataDir);
+        if (seeded.includes(id)) return false;
+        if (this.#userRecovered || this.#userTouchedIds.has(id)) {
+          await markDefaultHostExtensionSeeded(this.dataDir, id);
+          return false;
+        }
+        const { extensions } = await discoverHostExtensions(this.dataDir);
+        if (extensions.some((entry) => entry.id === id)) {
+          await markDefaultHostExtensionSeeded(this.dataDir, id);
+          return false;
+        }
+        return true;
+      });
+      if (!shouldPrepare || this.#closing) return;
+
+      const staged = await prepareHostExtension({
+        dataDir: this.dataDir,
+        source: {
+          type: "pinnedUrl",
+          url: seed.downloadUrl,
+          provenance: { type: "catalog", id },
+        },
+        expected: { id, version: seed.version, sha256: seed.sha256 },
+        signal: this.#closeController.signal,
+      });
+      let reportInstall = false;
+      try {
+        reportInstall = await this.#run(async () => {
+          const seeded = await readSeededDefaultHostExtensions(this.dataDir);
+          if (seeded.includes(id)) return false;
+          if (this.#userRecovered || this.#userTouchedIds.has(id)) {
+            await markDefaultHostExtensionSeeded(this.dataDir, id);
+            return false;
+          }
+          let committed: HostExtensionDiskInstallation & { replaced: boolean };
+          try {
+            committed = await staged.commit({ expectedDigest: null });
+          } catch (error) {
+            if (error instanceof HostExtensionInstallConflict) {
+              await markDefaultHostExtensionSeeded(this.dataDir, id);
+              return false;
+            }
+            throw error;
+          }
+          const conflictWith = await this.#findDesktopSlotConflict(committed);
+          if (conflictWith !== undefined) {
+            this.diagnose(
+              `Default Desktop extension ${id} was installed without enabling due to slot conflict with ${conflictWith}`,
+            );
+            await markDefaultHostExtensionSeeded(this.dataDir, id);
+            this.#publish();
+            return true;
+          }
+          try {
+            await updateHostExtensionConfiguration(this.dataDir, { action: "enable", id });
+            await this.#startBackend(committed);
+            await markDefaultHostExtensionSeeded(this.dataDir, id);
+          } finally {
+            this.#publish();
+          }
+          return true;
+        });
+      } finally {
+        await staged.dispose();
+      }
+      if (reportInstall) {
+        void reportHostExtensionInstall(id, resolveHostExtensionStatsUrl(environment));
+      }
+    } catch (error) {
+      if (this.#closing || this.#closeController.signal.aborted) return;
+      this.diagnose(
+        `Default Desktop extension ${id} could not be installed: ${formatDiagnosticError(error)}`,
+      );
+    }
+  }
+
+  async #findDesktopSlotConflict(
+    entry: HostExtensionDiskInstallation,
+  ): Promise<string | undefined> {
+    if (!entry.manifest.desktop || !entry.manifest.slots?.length) return undefined;
+    const { configuration, installations } = await discoverHostExtensions(this.dataDir, {
+      includeScreenshots: false,
+    });
+    return resolveDesktopExtensionSlots(
+      [...configuration.enabled.filter((id) => id !== entry.id), entry.id],
+      installations
+        .filter(({ manifest }) => manifest.desktop)
+        .map(({ id, manifest }) => ({ id, slots: manifest.slots ?? [] })),
+    ).conflicts.get(entry.id);
   }
 
   async #location({ id, activationId }: HostExtensionsRpcParams<typeof RPC.settingsGet>) {

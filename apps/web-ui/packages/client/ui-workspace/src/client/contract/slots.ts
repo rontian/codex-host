@@ -65,7 +65,9 @@ import type {
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import type { ShortcutCatalogEntry } from "@deepseek-ai/dsh-client-shortcuts/client";
 import type { WorkspaceShortcutState } from "../shortcuts.ts";
+import type { SectionMoveOutcome, SectionMovePayload } from "../rows/section-dnd.ts";
 import type { createWorkspaceViewStore } from "../stores.ts";
+import type { ThreadSectionManageRequest } from "../session-actions/ManageThreadSection.tsx";
 
 /**
  * Owner share of the directory-flow holes: the complete conversation between
@@ -134,6 +136,41 @@ export interface SessionRowScheduleOwnerProps {
   readonly sessionId: SessionId;
 }
 
+/** Lightweight group-chat metadata projected into Pinned and Recent sidebar sections. */
+export interface SidebarGroupRoomItem {
+  readonly roomId: string;
+  readonly title: string;
+  readonly pinned: boolean;
+  readonly updatedAt: number;
+  readonly memberThreadIds?: readonly SessionId[] | undefined;
+  readonly remote?:
+    | {
+        readonly hostId: string;
+        readonly displayName: string;
+        readonly state?: string | undefined;
+        readonly color?: string | undefined;
+      }
+    | undefined;
+}
+
+/** Owner share for the collapsible Group Chats sidebar section between Pinned and Workspaces. */
+export interface SidebarGroupSectionOwnerProps {
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+  readonly rowKey: string;
+  readonly roomIds?: readonly string[] | undefined;
+  readonly showHost?: boolean | undefined;
+  readonly allowCreate?: boolean | undefined;
+}
+
+/** Owner share for a single Group Chat row rendered inside Pinned or Recent. */
+export interface SidebarGroupRowOwnerProps {
+  readonly roomId: string;
+  readonly rowKey: string;
+  readonly placement: "pinned" | "recent";
+  readonly showHost?: boolean | undefined;
+}
+
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface SlotMap {
     /** Directory-flow hole under the conversation empty-state picker (declared by the WorkspacePicker entry). */
@@ -156,6 +193,12 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
     };
     /** Persistent identity decoration, independent of transient activity and available on archived rows. */
     "sidebar.session.row.identity": {
+      kind: "list";
+      scope: "root";
+      owner: SessionRowScheduleOwnerProps;
+    };
+    /** Compact inline prefix rendered between the row identity cell and the session title. */
+    "sidebar.session.row.titlePrefix": {
       kind: "list";
       scope: "root";
       owner: SessionRowScheduleOwnerProps;
@@ -236,6 +279,18 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
       scope: "root";
       owner: SessionRowOwnerProps;
     };
+    /** Collapsible Group Chats sidebar section between Pinned and Workspaces. */
+    "sidebar.workspaces.groups.section": {
+      kind: "single";
+      scope: "root";
+      owner: SidebarGroupSectionOwnerProps;
+    };
+    /** Single Group Chat row projected into Pinned or interleaved into Recent. */
+    "sidebar.workspaces.groups.row": {
+      kind: "single";
+      scope: "root";
+      owner: SidebarGroupRowOwnerProps;
+    };
   }
 }
 
@@ -278,6 +333,12 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>;
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>;
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>;
+    /** Local, non-draft, non-subagent, harness-backed session IDs eligible for custom sections. */
+    nativeThreads: HostObservable<ReadonlySet<SessionId>>;
+    /** Session IDs that currently have an in-flight custom section move request. */
+    movingSectionSessions: HostObservable<ReadonlySet<SessionId>>;
+    /** Active Group Chat rooms projected into Pinned and Recent sidebar sections. */
+    groupRooms: HostObservable<readonly SidebarGroupRoomItem[]>;
   };
   /** Open the browser search and focus its input. */
   requestSearch: () => void;
@@ -295,6 +356,8 @@ export type WorkspaceBrowserInjected = {
    * Workspace, then the recent Workspace, or clear into the New Session view.
    */
   startSession: (workspaceId?: WorkspaceId) => void;
+  /** Copy the source Host's exact directory path without opening its Workspace or Session. */
+  copyWorkingDirectory: (cwd: string) => void;
   /** Open a real Session. */
   open: (sessionId: SessionId) => void;
   /** Acknowledge unread completion reminders for the given Sessions without opening them. */
@@ -341,6 +404,11 @@ export type WorkspaceBrowserInjected = {
   unarchiveSession: (sessionId: SessionId) => Promise<void>;
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>;
+  requestManageThreadSection?: (request: ThreadSectionManageRequest) => void;
+  /** Move a session into, within, or out of a custom section under a per-session in-flight lock. */
+  moveSessionToSection?: (payload: SectionMovePayload) => Promise<SectionMoveOutcome>;
+  /** Publish the sidebar's active Host/Workspace-filtered session IDs for row menu actions. */
+  setScopedSessionIds?: (ids: ReadonlySet<SessionId> | null) => void;
 };
 
 /** The browser's declared viewing store handle, shared with the row actions that write view state. */
@@ -361,14 +429,19 @@ export type SessionRowActionProps<Injected extends object = object> =
 /** One transient Workspace notice rendered by the overlay toast entry. */
 export type RowToast =
   | { kind: "archived" | "stoppedAndArchived"; sessionId: SessionId; failedChildren?: number }
+  | { kind: "deleted"; failedChildren?: number }
   | { kind: "archiveFailed"; message: string }
   | { kind: "unarchiveFailed"; message: string }
+  | { kind: "deleteFailed"; message: string }
   | { kind: "pinFailed"; message: string }
   | { kind: "unpinFailed"; message: string }
   | { kind: "archivedNotOpenable" }
   | { kind: "defaultWorkspaceFailed" }
   | { kind: "sessionLinkCopied" }
   | { kind: "sessionLinkCopyFailed" }
+  | { kind: "workingDirectoryCopied" }
+  | { kind: "workingDirectoryCopyFailed" }
+  | { kind: "sectionSyncPending" }
   /**
    * An explicit New Session request that failed. `message` is untranslated:
    * a Host refusal as `code: message` — the stable code stays in the copy so
@@ -376,7 +449,9 @@ export type RowToast =
    */
   | { kind: "createFailed"; message: string }
   | { kind: "forkFailed"; message: string }
-  | { kind: "recentVisitsStorageFailed" };
+  | { kind: "recentVisitsStorageFailed" }
+  | { kind: "sectionMoveUnknown" }
+  | { kind: "sectionMoveFailed"; message: string };
 
 /** The notice on display; `seq` keys remounts so a repeated notice restarts its hold. */
 export type RowToastState = RowToast & { seq: number };
@@ -435,6 +510,26 @@ export interface ArchiveChildrenInjected {
   choose: (request: ArchiveChildrenRequest, includeChildren: boolean) => void;
 }
 
+/** Delete action share (menu row): opens the delete confirmation dialog. */
+export interface DeleteSessionInjected {
+  requestSessionDelete: (sessionId: SessionId) => void;
+}
+
+/** A Session delete confirmation request, optionally including display-tree descendants. */
+export interface DeleteSessionRequest {
+  sessionId: SessionId;
+  title: string;
+  running: boolean;
+  children: readonly { id: SessionId; title: string; running: boolean }[];
+}
+
+/** Delete confirmation dialog share. */
+export interface DeleteSessionDialogInjected {
+  hooks: { deleteRequest: HostObservable<DeleteSessionRequest | null> };
+  dismiss: () => void;
+  deleteSession: (request: DeleteSessionRequest, includeChildren: boolean) => Promise<void>;
+}
+
 /**
  * A stop-and-archive confirmation the archive action asked for: the Host
  * refused the plain archive because this work still runs.
@@ -473,6 +568,11 @@ export interface SessionArchiveConfirmInjected {
 /** Clipboard action uses list metadata only. */
 export interface CopySessionLinkInjected {
   copySessionLink: (sessionId: SessionId) => void;
+}
+
+/** Shared clipboard action for Workspace and Session directory menus. */
+export interface CopyWorkingDirectoryInjected {
+  copyWorkingDirectory: (cwd: string) => void;
 }
 
 /** A menu-local action bound to its source and the draft that was current on opening. */
@@ -550,6 +650,12 @@ export type SessionArchiveConfirmProps = PropsRuntime<"shell.overlay"> &
   Omit<SessionArchiveConfirmInjected, "hooks"> &
   PropsHooks<SessionArchiveConfirmInjected["hooks"]>;
 
+/** Props of the delete-session dialog entry in `shell.overlay`. */
+export type DeleteSessionDialogProps = PropsRuntime<"shell.overlay"> &
+  PropsLocale<"workspace"> &
+  Omit<DeleteSessionDialogInjected, "hooks"> &
+  PropsHooks<DeleteSessionDialogInjected["hooks"]>;
+
 /**
  * Props of the row toast entry in `shell.overlay`. The declared viewing store
  * carries the archived filter; the archived notice omits its filter action
@@ -567,7 +673,10 @@ export type WorkspaceBrowserProps = PropsRuntime<"sidebar.workspaces"> &
     | "sidebar.workspaces.directoryFlow"
     | "sidebar.workspaces.session.menu.item"
     | "sidebar.workspaces.session.row.action"
+    | "sidebar.workspaces.groups.section"
+    | "sidebar.workspaces.groups.row"
     | "sidebar.session.row.identity"
+    | "sidebar.session.row.titlePrefix"
     | "sidebar.session.row.leading"
     | "sidebar.session.row.hover"
   > &

@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
+import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import {
   parseAnnotatedMessage,
+  parseGroupContextMessage,
   parseThreadWatchNotice,
   responseAnnotationsOf,
 } from "@codexhost/shared-contracts";
@@ -14,6 +16,8 @@ import type {
 } from "@deepseek-ai/dsh-api-session-controller/client";
 import type { MessageImageSource } from "@deepseek-ai/dsh-client-ui-conversation/client";
 import {
+  IconChevronDownOutlineRegular,
+  IconChevronUpOutlineRegular,
   IconEditOutlineRegular,
   fileExtension,
   FileTypeIcon,
@@ -32,6 +36,7 @@ import type {
 } from "../contract/slots.ts";
 import { annotationLabels } from "../markdown-labels.ts";
 import type { ModelRetryNode, TurnErrorNode, UserMessageNode } from "../contract/snapshot.ts";
+import { GroupContextMessage } from "./GroupContextMessage.tsx";
 import { ThreadWatchNotice } from "./ThreadWatchNotice.tsx";
 import { CompactionItem } from "./CompactionItem.tsx";
 import { ContextInjectionRow } from "./ContextInjectionRow.tsx";
@@ -39,6 +44,7 @@ import { MessageIconActions } from "./MessageIconActions.tsx";
 import { clampMultiClickSelection } from "./response-selection.ts";
 import { useTurnMessageTime } from "./turn-message-time.ts";
 import { SentMessageEditor } from "./SentMessageEditor.tsx";
+import { useUserBubbleCollapse } from "./use-user-bubble-collapse.ts";
 import css from "./MessageItem.module.css";
 
 type UserImage = Extract<UserMessageNode["content"][number], { type: "image" }>;
@@ -229,6 +235,7 @@ function UserStyleBubble({
   previewAttachments,
   references,
   links,
+  sessionId,
   editor,
   t,
 }: {
@@ -236,6 +243,7 @@ function UserStyleBubble({
   /** Selected passages the message carried, shown above the bubble. */
   responseAnnotations?: readonly ResponseAnnotation[] | undefined;
   links?: ChatLinks | undefined;
+  sessionId?: SessionId | undefined;
   editor?: ReactNode;
   renderMessageImages: ChatNodeOwnerProps["renderMessageImages"];
   /** Optional IconActions (or similar) below the bubble; receives the joined text. */
@@ -259,6 +267,9 @@ function UserStyleBubble({
   const truncated = (total: number): string => t("json.truncated", { total });
   const showBubble = text !== "" || rest.length > 0;
   const notice = parseThreadWatchNotice(text);
+  const groupContext = notice ? null : parseGroupContextMessage(text);
+  const canCollapse = !notice && !groupContext && !editor && showBubble;
+  const collapse = useUserBubbleCollapse(canCollapse, `${text}\0${String(rest.length)}`);
   return (
     <div
       className={notice ? css.noticeRow : css.userRow}
@@ -315,28 +326,95 @@ function UserStyleBubble({
           </div>
         )}
         {editor ??
-          (showBubble && (
-            <div
-              className={notice ? undefined : css.bubble}
-              onClick={(event) => {
-                if (event.detail >= 2) clampMultiClickSelection(event.currentTarget);
-              }}
-            >
-              {notice ? (
-                <ThreadWatchNotice entries={notice} links={links} t={t} />
-              ) : (
-                projectUserText(text, referenceLabels, skillNames, "skill", references)
-              )}
-              {rest.map((block, i) => (
-                <JsonBlock
-                  key={i}
-                  label={t("message.extraBlock")}
-                  payload={block}
-                  truncatedLabel={truncated}
-                />
-              ))}
-            </div>
-          ))}
+          (showBubble &&
+            (notice ? (
+              <div
+                onClick={(event) => {
+                  if (event.detail >= 2) clampMultiClickSelection(event.currentTarget);
+                }}
+              >
+                <ThreadWatchNotice entries={notice} links={links} sessionId={sessionId} t={t} />
+                {rest.map((block, i) => (
+                  <JsonBlock
+                    key={i}
+                    label={t("message.extraBlock")}
+                    payload={block}
+                    truncatedLabel={truncated}
+                  />
+                ))}
+              </div>
+            ) : groupContext ? (
+              <div
+                onClick={(event) => {
+                  if (event.detail >= 2) clampMultiClickSelection(event.currentTarget);
+                }}
+              >
+                <GroupContextMessage context={groupContext} t={t} />
+                {rest.map((block, i) => (
+                  <JsonBlock
+                    key={i}
+                    label={t("message.extraBlock")}
+                    payload={block}
+                    truncatedLabel={truncated}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div
+                ref={collapse.bubbleRef}
+                className={
+                  collapse.collapsible ? `${css.bubble} ${css.bubbleCollapsible}` : css.bubble
+                }
+                data-user-bubble-collapsed={collapse.collapsed || undefined}
+              >
+                <div
+                  ref={collapse.contentRef}
+                  className={
+                    collapse.collapsed
+                      ? `${css.bubbleContent} ${css.bubbleContentCollapsed}`
+                      : css.bubbleContent
+                  }
+                  onClick={(event) => {
+                    if (event.detail >= 2) clampMultiClickSelection(event.currentTarget);
+                  }}
+                >
+                  {projectUserText(text, referenceLabels, skillNames, "skill", references, true)}
+                  {rest.map((block, i) => (
+                    <JsonBlock
+                      key={i}
+                      label={t("message.extraBlock")}
+                      payload={block}
+                      truncatedLabel={truncated}
+                    />
+                  ))}
+                </div>
+                {collapse.collapsible && (
+                  <div
+                    className={
+                      collapse.expanded
+                        ? `${css.bubbleToggleRow} ${css.bubbleToggleRowExpanded}`
+                        : css.bubbleToggleRow
+                    }
+                    data-user-bubble-toggle-row
+                  >
+                    <button
+                      type="button"
+                      className={css.bubbleToggle}
+                      aria-expanded={collapse.expanded}
+                      data-user-bubble-toggle
+                      onClick={collapse.toggle}
+                    >
+                      <span>{collapse.expanded ? t("message.collapse") : t("message.expand")}</span>
+                      {collapse.expanded ? (
+                        <IconChevronUpOutlineRegular className={css.bubbleToggleIcon} />
+                      ) : (
+                        <IconChevronDownOutlineRegular className={css.bubbleToggleIcon} />
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )))}
         {referenceLabels.length > 0 && (
           <div className={css.referenceSummary}>
             {t("message.referenceSummary", {
@@ -469,8 +547,12 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
   messageEditing,
   useProjection,
   links,
+  sessionId,
   t,
-}: ChatNodeViewProps<"user" | "steering"> & { links?: ChatLinks | undefined }) {
+}: ChatNodeViewProps<"user" | "steering"> & {
+  links?: ChatLinks | undefined;
+  sessionId?: SessionId | undefined;
+}) {
   const data = node.data;
   const turn =
     node.location.kind === "turn" || node.location.kind === "step"
@@ -487,6 +569,7 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
       }
       references={{ openFile, openSkill }}
       links={links}
+      sessionId={sessionId}
       renderMessageImages={renderMessageImages}
       responseAnnotations={data.responseAnnotations}
       {...(data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels })}

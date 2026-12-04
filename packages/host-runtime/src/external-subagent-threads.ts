@@ -5,12 +5,16 @@ import type {
   HostThreadSnapshot,
   HostTurnSnapshot,
 } from "@codexhost/harness-adapter";
-import type { StoredThreadRecordV1, StoredTurnMappingV1 } from "@codexhost/mapping-store";
+import type {
+  StoredThreadRecordV1,
+  StoredThreadSummaryV1,
+  StoredTurnMappingV1,
+} from "@codexhost/mapping-store";
 import { projectHistoricalTurn, type JsonObject, type TodoPlan } from "@codexhost/protocol-core";
 import { hostThreadIdSchema, type NativeSessionRef } from "@codexhost/shared-contracts";
 
 import { withoutInjectedText } from "./external-thread-side-chat.js";
-import type { ExternalThreadStore } from "./external-thread-repository.js";
+import { normalizeTurnTiming, type ExternalThreadStore } from "./external-thread-repository.js";
 
 function childCreateRequest(
   parent: Pick<StoredThreadRecordV1, "hostThreadId" | "harnessId">,
@@ -39,14 +43,16 @@ function subagentMaterializer(
   const previousRef = previousParent?.nativeSessionRef;
   let legacy:
     | Promise<{
-        byRequest: Map<string, StoredThreadRecordV1>;
-        children: Map<string, StoredThreadRecordV1[]>;
+        byRequest: Map<string, StoredThreadSummaryV1>;
+        children: Map<string, StoredThreadSummaryV1[]>;
       }>
     | undefined;
   const legacyRecords = () =>
-    (legacy ??= store.listThreads().then((records) => {
-      const byRequest = new Map<string, StoredThreadRecordV1>();
-      const children = new Map<string, StoredThreadRecordV1[]>();
+    (legacy ??= (
+      store.listSubagentThreads ? store.listSubagentThreads() : store.listThreadSummaries()
+    ).then((records) => {
+      const byRequest = new Map<string, StoredThreadSummaryV1>();
+      const children = new Map<string, StoredThreadSummaryV1[]>();
       for (const record of records) {
         if (!record.subagent || record.harnessId !== parent.harnessId || !record.nativeSessionRef)
           continue;
@@ -67,7 +73,7 @@ function subagentMaterializer(
       return { byRequest, children };
     }));
   const rebind = async (
-    existing: StoredThreadRecordV1,
+    existing: StoredThreadSummaryV1,
     owner: StoredThreadRecordV1,
     visited = new Set<string>(),
   ): Promise<StoredThreadRecordV1> => {
@@ -117,10 +123,10 @@ function subagentMaterializer(
       existing = await store.getThreadByCreateRequest(previousRequest);
     if (!existing) {
       const { byRequest } = await legacyRecords();
-      existing =
+      const matched =
         byRequest.get(createRequestId) ??
-        (previousRequest ? byRequest.get(previousRequest) : undefined) ??
-        null;
+        (previousRequest ? byRequest.get(previousRequest) : undefined);
+      if (matched) existing = await store.getThread(matched.hostThreadId);
     }
     if (existing?.state === "ready") {
       if (existing.nativeSessionRef?.nativeSessionId === nativeRef.nativeSessionId) return existing;
@@ -173,6 +179,7 @@ export async function projectExternalTurn(
   turn: HostTurnSnapshot,
   materialize: ReturnType<typeof subagentMaterializer>,
   historicalPlans?: Map<string, TodoPlan>,
+  storedTiming?: { startedAtMs?: number; completedAtMs?: number },
 ): Promise<JsonObject> {
   const items = await Promise.all(
     turn.items.map(async (entry) => {
@@ -187,12 +194,18 @@ export async function projectExternalTurn(
     }),
   );
   const injected = record.injectedTurnPrefixes?.find(({ hostTurnId }) => hostTurnId === turnId);
+  const resolvedTiming = normalizeTurnTiming(turn) ?? normalizeTurnTiming(storedTiming);
   return projectHistoricalTurn(
     {
       threadId: record.hostThreadId,
       turnId,
       cwd: record.cwd,
-      snapshot: { ...turn, input: withoutInjectedText(turn.input, injected), items },
+      snapshot: {
+        ...turn,
+        ...(resolvedTiming ?? {}),
+        input: withoutInjectedText(turn.input, injected),
+        items,
+      },
     },
     historicalPlans,
   );
@@ -211,7 +224,14 @@ export async function projectExternalSnapshot(
     const mapping = record.turnMappings[index];
     if (!mapping) throw new Error("External Snapshot mapping is incomplete");
     turns.push(
-      await projectExternalTurn(record, mapping.hostTurnId, turn, materialize, historicalPlans),
+      await projectExternalTurn(
+        record,
+        mapping.hostTurnId,
+        turn,
+        materialize,
+        historicalPlans,
+        record.turnTimes?.[mapping.hostTurnId],
+      ),
     );
   }
   return { turns, historicalPlans };

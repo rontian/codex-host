@@ -1,5 +1,5 @@
 import type { JsonObject } from "@codexhost/protocol-core";
-import type { StoredSectionPlacementV1, StoredThreadRecordV1 } from "@codexhost/mapping-store";
+import type { StoredSectionPlacementV1, StoredThreadSummaryV1 } from "@codexhost/mapping-store";
 import type { ExternalThreadRepository } from "./external-thread-repository.js";
 import {
   findOfficialSection,
@@ -20,7 +20,7 @@ function pinError(response: JsonObject): string {
 
 /** Workspace metadata projects membership from the same canonical placements without starting Codex. */
 export function externalPinIds(
-  records: readonly StoredThreadRecordV1[],
+  records: readonly StoredThreadSummaryV1[],
   placements: readonly StoredSectionPlacementV1[],
 ): string[] {
   const visible = new Set(
@@ -44,7 +44,7 @@ export class ThreadPins {
 
   async list(): Promise<string[]> {
     const [records, placements] = await Promise.all([
-      this.repository.list(),
+      this.repository.listSummaries(),
       this.repository.listSectionPlacements(),
     ]);
     const externalIds = new Set(placements.map((entry) => String(entry.hostThreadId)));
@@ -68,7 +68,7 @@ export class ThreadPins {
 
   async set(threadId: string, pinned: boolean): Promise<string[]> {
     const [records, placements] = await Promise.all([
-      this.repository.list(),
+      this.repository.listSummaries(),
       this.repository.listSectionPlacements(),
     ]);
     const record = records.find((entry) => entry.hostThreadId === threadId);
@@ -112,10 +112,26 @@ export class ThreadPins {
       now: new Date(),
     });
     if (outcome.kind === "forward") {
-      const response = await this.requestOfficial("thread/section/move", move);
-      if (response.error) throw new ThreadSectionError(pinError(response));
+      const response = await this.requestOfficial("thread/section/move", move).catch(
+        async (error: unknown) => {
+          if (await outcome.confirm().catch(() => false)) return undefined;
+          throw new Error("Native pin change outcome is unknown; refresh before retrying", {
+            cause: error,
+          });
+        },
+      );
+      if (response?.error) throw new ThreadSectionError(pinError(response));
     } else if (outcome.kind === "error") {
       throw new ThreadSectionError(String(outcome.error.message ?? "Native pin change failed"));
+    } else if (outcome.kind === "needs-readback") {
+      const recovered = await outcome
+        .recover(() => this.repository.listSectionPlacements())
+        .catch(() => false);
+      if (!recovered) {
+        throw new Error("Native pin change outcome is unknown; refresh before retrying", {
+          cause: outcome.cause,
+        });
+      }
     }
     if (pinned) this.observedIds.add(threadId);
     else this.observedIds.delete(threadId);

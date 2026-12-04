@@ -1,9 +1,11 @@
 /** Shared presentation, capability badge, filtering, version, and safety helpers for Host extensions UI. */
 import {
+  HOST_EXTENSION_CATALOG_SCREENSHOT_PATH,
   compareExtensionVersions,
   hostExtensionCapabilities,
   hostExtensionGitHubSourceSchema,
   hostExtensionTargets,
+  resolveDesktopExtensionSlots,
   resolveLocalizedExtensionText,
   type DesktopExtensionCategory,
   type DesktopExtensionSettingField,
@@ -14,6 +16,7 @@ import {
   type HostExtensionListItem,
   type HostExtensionManifestV2,
   type HostExtensionTarget,
+  type HostExtensionsListResult,
   type JsonObject,
   type JsonValue,
 } from "@codexhost/shared-contracts";
@@ -234,32 +237,143 @@ export function extensionPageIconUrl({
     : resolveHostExtensionAssetUrl({ id, activationId, digest, path: manifest.icon }, document);
 }
 
+export function resolveCatalogIconProxyUrl(
+  entry: HostExtensionCatalogEntry | undefined,
+): string | undefined {
+  if (!entry?.icon) return undefined;
+  const safe = parseSafeIconUrl(entry.icon);
+  if (!safe) return undefined;
+  if (safe.startsWith("data:")) return safe;
+  try {
+    const query = new URLSearchParams({ id: entry.id, v: entry.version });
+    return new URL(`api/extensions/catalog-icon?${query.toString()}`, document.baseURI).href;
+  } catch {
+    return safe;
+  }
+}
+
 export function resolveHostIconUrl(
   item: HostExtensionListItem | undefined,
   catalogOrIconUrl: HostExtensionCatalogEntry | string | undefined,
 ): string | undefined {
   const localIcon = item?.state === "valid" ? parseSafeIconUrl(item.iconDataUrl) : null;
   if (localIcon) return localIcon;
-  const remoteRaw =
-    typeof catalogOrIconUrl === "string" ? catalogOrIconUrl : catalogOrIconUrl?.icon;
-  const remoteIcon = parseSafeIconUrl(remoteRaw);
-  return remoteIcon ?? undefined;
+  if (typeof catalogOrIconUrl === "string") {
+    return parseSafeIconUrl(catalogOrIconUrl) ?? undefined;
+  }
+  return resolveCatalogIconProxyUrl(catalogOrIconUrl);
+}
+
+export interface ExtensionScreenshotSource {
+  readonly src: string;
+  readonly fallbackSrc?: string | undefined;
+}
+
+export function resolveCatalogScreenshotProxyUrl(
+  entry: HostExtensionCatalogEntry,
+  index: number,
+  rawUrl: string,
+): string | undefined {
+  const safe = parseSafeHttpUrl(rawUrl);
+  if (!safe) return undefined;
+  try {
+    const query = new URLSearchParams({
+      id: entry.id,
+      index: String(index),
+      v: entry.version,
+    });
+    const relativePath = HOST_EXTENSION_CATALOG_SCREENSHOT_PATH.replace(/^\/+/u, "");
+    return new URL(`${relativePath}?${query.toString()}`, document.baseURI).href;
+  } catch {
+    return safe;
+  }
+}
+
+export function resolveScreenshotSources(
+  item: HostExtensionListItem | undefined,
+  catalogEntry: HostExtensionCatalogEntry | undefined,
+): readonly ExtensionScreenshotSource[] {
+  const local = (item?.state === "valid" ? (item.screenshotDataUrls ?? []) : []).filter((url) =>
+    SAFE_SCREENSHOT_DATA_URL.test(url),
+  );
+  if (local.length > 0) return local.map((src) => ({ src }));
+  if (
+    item?.state === "valid" &&
+    item.manifest.screenshots &&
+    item.manifest.screenshots.length > 0
+  ) {
+    return item.manifest.screenshots.map((path) => ({
+      src: resolveHostExtensionAssetUrl(
+        { id: item.id, activationId: item.activationId, digest: item.digest, path },
+        document,
+      ),
+    }));
+  }
+  const remote: ExtensionScreenshotSource[] = [];
+  const catalogScreenshots = catalogEntry?.screenshots ?? [];
+  for (let index = 0; index < catalogScreenshots.length; index += 1) {
+    const raw = catalogScreenshots[index];
+    if (!raw || !catalogEntry) continue;
+    const safe = parseSafeHttpUrl(raw);
+    if (!safe) continue;
+    const proxied = resolveCatalogScreenshotProxyUrl(catalogEntry, index, safe) ?? safe;
+    remote.push(proxied !== safe ? { src: proxied, fallbackSrc: safe } : { src: safe });
+  }
+  return remote;
 }
 
 export function resolveScreenshotUrls(
   item: HostExtensionListItem | undefined,
   catalogEntry: HostExtensionCatalogEntry | undefined,
 ): readonly string[] {
-  const local = (item?.state === "valid" ? (item.screenshotDataUrls ?? []) : []).filter((url) =>
-    SAFE_SCREENSHOT_DATA_URL.test(url),
-  );
-  if (local.length > 0) return local;
-  const remote: string[] = [];
-  for (const raw of catalogEntry?.screenshots ?? []) {
-    const safe = parseSafeHttpUrl(raw);
-    if (safe) remote.push(safe);
+  return resolveScreenshotSources(item, catalogEntry).map((entry) => entry.src);
+}
+
+function compareCatalogEntriesByRank(
+  left: HostExtensionCatalogEntry,
+  right: HostExtensionCatalogEntry,
+): number {
+  const officialDelta =
+    Number(right.trustTier === "official") - Number(left.trustTier === "official");
+  if (officialDelta !== 0) return officialDelta;
+  const downloadsDelta = (right.downloads ?? 0) - (left.downloads ?? 0);
+  if (downloadsDelta !== 0) return downloadsDelta;
+  const iconDelta = Number(Boolean(right.icon)) - Number(Boolean(left.icon));
+  if (iconDelta !== 0) return iconDelta;
+  const crossPlatformDelta =
+    Number(right.targets.includes("web") && right.targets.includes("desktop")) -
+    Number(left.targets.includes("web") && left.targets.includes("desktop"));
+  if (crossPlatformDelta !== 0) return crossPlatformDelta;
+  const starsDelta = (right.stars ?? 0) - (left.stars ?? 0);
+  if (starsDelta !== 0) return starsDelta;
+  return left.id.localeCompare(right.id, "en");
+}
+
+const MAX_EXPLICIT_FEATURED_ENTRIES = 12;
+
+/**
+ * Pick curated entries for the Featured showcase section on the Marketplace home.
+ * When any entry explicitly declares `featured: true`, only those curated entries are returned
+ * (ordered by ascending `featuredOrder`, then rank tie-breaker, up to 12 entries).
+ * Otherwise falls back to the automatic top-`limit` ranking.
+ */
+export function selectFeaturedCatalogEntries(
+  entries: readonly HostExtensionCatalogEntry[],
+  limit = 3,
+): readonly HostExtensionCatalogEntry[] {
+  const explicit = entries.filter((entry) => entry.featured === true);
+  if (explicit.length > 0) {
+    return [...explicit]
+      .sort((left, right) => {
+        const leftOrder = left.featuredOrder ?? Number.POSITIVE_INFINITY;
+        const rightOrder = right.featuredOrder ?? Number.POSITIVE_INFINITY;
+        if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+        return compareCatalogEntriesByRank(left, right);
+      })
+      .slice(0, MAX_EXPLICIT_FEATURED_ENTRIES);
   }
-  return remote;
+  if (entries.length <= limit) return [...entries].sort(compareCatalogEntriesByRank);
+  return [...entries].sort(compareCatalogEntriesByRank).slice(0, limit);
 }
 
 export function hasHostCatalogUpdate(
@@ -274,6 +388,24 @@ export function needsAttention(item: HostExtensionListItem): boolean {
   return (
     item.state !== "valid" || item.backendState === "failed" || Boolean(item.desktopConflictWith)
   );
+}
+
+export function findDesktopSlotConflictForExtension(
+  item: HostExtensionListItem,
+  list: HostExtensionsListResult,
+): string | undefined {
+  if (item.state !== "valid") return undefined;
+  if (item.desktopConflictWith) return item.desktopConflictWith;
+  if (!item.manifest.desktop || !item.manifest.slots?.length) return undefined;
+  return resolveDesktopExtensionSlots(
+    [...list.configuration.enabled.filter((id) => id !== item.id), item.id],
+    list.extensions
+      .filter(
+        (entry): entry is HostExtensionValidItem =>
+          entry.state === "valid" && Boolean(entry.manifest.desktop),
+      )
+      .map(({ id, manifest }) => ({ id, slots: manifest.slots ?? [] })),
+  ).conflicts.get(item.id);
 }
 
 export function categoryLabelForLocale(

@@ -57,6 +57,7 @@ export interface PeerThreadSourceOptions {
   host: PeerChHostClient;
   onCatalogChanged(): unknown;
   onThreadChanged(threadId: string): unknown;
+  onThreadInteraction?: (threadId: string) => unknown;
   onThreadConfigurationChanged?: (threadId: string) => void;
   onUsageChanged?: (threadId: string) => void;
   onCatalogInspectionChanged?: () => void;
@@ -145,6 +146,24 @@ export class PeerThreadSource {
     }
   }
 
+  forgetDeleted(threadId: string): void {
+    this.knownArchived.delete(threadId);
+    this.confirmedAncestors.delete(threadId);
+    this.tree.forget(threadId);
+    if (this.pinnedIds.includes(threadId)) {
+      this.pinnedIds = this.pinnedIds.filter((id) => id !== threadId);
+      this.pinSeq++;
+    }
+  }
+
+  async deleteSession(threadId: string): Promise<void> {
+    if (this.closed) {
+      throw new RpcError("remote/offline", "Remote peer host client is closed");
+    }
+    await this.host.request("thread/delete", { threadId });
+    if (!this.closed) this.forgetDeleted(threadId);
+  }
+
   private invalidateTree(nextEpoch: string | undefined, clearKnownArchived = false): void {
     this.treeGeneration++;
     this.listGeneration++;
@@ -176,7 +195,11 @@ export class PeerThreadSource {
       if (event.type === "harness-inspection-changed" || event.type === "hello") {
         options.onCatalogInspectionChanged?.();
       }
-      if (event.type === "changed" && event.method === "codexhost/thread/configuration/updated") {
+      if (
+        event.type === "changed" &&
+        (event.method === "codexhost/thread/configuration/updated" ||
+          event.method === "thread/settings/updated")
+      ) {
         options.onThreadConfigurationChanged?.(event.threadId);
       }
       if (event.type === "hello") {
@@ -202,6 +225,9 @@ export class PeerThreadSource {
         thread: async (threadId) => {
           await options.onThreadChanged(threadId);
         },
+        interaction: async (threadId) => {
+          await options.onThreadInteraction?.(threadId);
+        },
         usage: (threadId) => {
           options.onUsageChanged?.(threadId);
         },
@@ -217,6 +243,9 @@ export class PeerThreadSource {
         },
         archived: (threadId, archived) => {
           this.setArchived(threadId, archived);
+        },
+        deleted: (threadId) => {
+          this.forgetDeleted(threadId);
         },
         connection: (online) => {
           if (!online) {

@@ -5,7 +5,15 @@ import type {
 } from "@codexhost/shared-contracts";
 
 export interface DesktopExtensionsMessages {
+  readonly subtitle: string;
   readonly moreActions: string;
+  readonly filterButton: string;
+  readonly tabAll: string;
+  readonly sectionFeatured: string;
+  readonly sectionCommunity: string;
+  readonly sectionInstalled: string;
+  readonly refreshMarket: string;
+  readonly platformWebOnlyShort: string;
   readonly contentLocaleLabel: string;
   readonly contentLocaleFollowSystem: string;
   readonly contentLocaleZh: string;
@@ -86,6 +94,7 @@ export interface DesktopExtensionsMessages {
   readonly updating: string;
   readonly updateToVersion: string;
   readonly installedBadge: string;
+  readonly installedDisabledBadge: string;
   readonly uninstall: string;
   readonly uninstalling: string;
   readonly uninstallConfirmPrompt: string;
@@ -99,6 +108,8 @@ export interface DesktopExtensionsMessages {
   readonly marketplaceFallbackNotice: string;
   readonly marketplaceLoadFailed: string;
   readonly installedSuccess: string;
+  readonly installedSlotConflict: string;
+  readonly installedDisabled: string;
   readonly updatedSuccess: string;
   readonly uninstalledSuccess: string;
   readonly installFailed: string;
@@ -109,6 +120,12 @@ export interface DesktopExtensionsMessages {
   readonly authorBy: string;
   readonly githubRepository: string;
   readonly downloadsLabel: string;
+  readonly detailTabsLabel: string;
+  readonly detailTabOverview: string;
+  readonly detailTabChangelog: string;
+  readonly changelogNewBadge: string;
+  readonly changelogCurrentBadge: string;
+  readonly changelogViewRelease: string;
   readonly screenshotsTitle: string;
   readonly screenshotAlt: string;
   readonly screenshotPreviewLabel: string;
@@ -187,7 +204,15 @@ export interface DesktopExtensionsMessages {
 }
 
 export const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze({
+  subtitle: "Themes, widgets, pages, and tools for Codex Desktop and CH Web.",
   moreActions: "More actions",
+  filterButton: "Filter",
+  tabAll: "All",
+  sectionFeatured: "Featured",
+  sectionCommunity: "Community",
+  sectionInstalled: "Installed",
+  refreshMarket: "Refresh catalog",
+  platformWebOnlyShort: "Web only",
   contentLocaleLabel: "Extension language",
   contentLocaleFollowSystem: "Follow system",
   contentLocaleZh: "简体中文",
@@ -207,16 +232,16 @@ export const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze
   ]),
   createPromptLabel: "Prompt for your AI assistant",
   createPromptTemplate: [
-    "Please read and strictly follow the official codexhost plugin authoring guide (Skill):",
+    "Please read the codexhost plugin authoring guide:",
     "https://raw.githubusercontent.com/BytePioneer-AI/codex-host/main/.agents/skills/codexhost-add-desktop-extension/SKILL.md",
     "",
-    "Build a codexhost unified plugin (manifestVersion: 2) for me with the following goal:",
+    "Build a codexhost plugin (manifestVersion: 2) for me with this goal:",
     "[Describe what you want the plugin to do, e.g. a standalone page with a floating timer widget]",
     "",
     "Requirements:",
-    "1. Provide manifest.json (manifestVersion: 2) with bilingual (en & zh-CN) name, description, Markdown details, categories, optional settingsSchema, icon, and screenshots.",
-    "2. Use page for a standalone view and widget for a main-window widget. Each uses one .mjs entry exporting mount(root, api) on both Desktop and Web, with optional CSS, --cx-page-* theme tokens, and relative .mjs imports (e.g. ../shared/timer.mjs). For widgets, set pointer-events: auto only on interactive surfaces. Add desktop, web, or backend only when needed.",
-    "3. Package a .zip with manifest.json at the root. Show how to import and enable it in Desktop Settings → Plugins or Web’s top-level Plugins → Plugin Center, and publish to GitHub. In Web, enabled pages also open from that sidebar section.",
+    "1. Provide manifest.json (manifestVersion: 2) with bilingual (en & zh-CN) name, description, Markdown details, categories, and optional settingsSchema (omit if no settings form is needed), icon, and screenshots.",
+    "2. Use page for a standalone view and widget for a main-window widget. Each uses one .mjs entry exporting mount(root, api) on both Desktop and Web, with optional CSS, --cx-page-* theme tokens, and relative .mjs imports (e.g. ../shared/timer.mjs). For widgets, set pointer-events: auto only on interactive surfaces. Add desktop, web (supports dom/session/threads/navigate/harnesses/tabIcon), or backend (supports ctx.activity/harnesses/windows) only when needed.",
+    "3. Package a .zip with manifest.json at the root. Explain how to test via local folder or .zip import in Desktop Settings → Plugins or Web’s Plugins workspace, and how to publish a GitHub Release with the .zip asset and Release Notes. In Web, enabled pages open from the tabs at the top of the Plugins workspace.",
   ].join("\n"),
   createCopyPrompt: "Copy prompt",
   createPromptCopied: "Copied",
@@ -266,7 +291,7 @@ export const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze
   pageLoadFailed: "{message}",
   pageClosedDisabled: "Closed the extension page because the plugin was disabled or removed.",
   pageNoBackend: "Extension “{id}” does not declare a backend.",
-  searchPlaceholder: "Search name, author, category, or description…",
+  searchPlaceholder: "Search plugins…",
   searchLabel: "Search plugins",
   clearSearch: "Clear search",
   noMatchesTitle: "No matching plugins",
@@ -293,6 +318,7 @@ export const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze
   updating: "Updating…",
   updateToVersion: "Update to v{version}",
   installedBadge: "Installed",
+  installedDisabledBadge: "Installed · Off",
   uninstall: "Uninstall",
   uninstalling: "Uninstalling…",
   uninstallConfirmPrompt: "Remove this plugin?",
@@ -308,7 +334,11 @@ export const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze
   marketplaceFallbackNotice:
     "The remote catalog is unreachable. You can still install plugins from GitHub, a ZIP, or a local directory.",
   marketplaceLoadFailed: "Could not load plugin marketplace: {message}",
-  installedSuccess: "Installed “{name}” (v{version}). Enable it when ready.",
+  installedSuccess: "Installed and enabled “{name}” (v{version}).",
+  installedSlotConflict:
+    "Installed “{name}” (v{version}), but left it disabled because a Desktop slot conflicts with {other}. Disable {other} first to enable it.",
+  installedDisabled:
+    "Installed “{name}” (v{version}), currently disabled. Review or enable it in Installed.",
   updatedSuccess: "Updated “{name}” to v{version}.",
   uninstalledSuccess: "Uninstalled “{name}”.",
   installFailed: "Could not install plugin: {message}",
@@ -319,6 +349,12 @@ export const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze
   authorBy: "By {author}",
   githubRepository: "GitHub",
   downloadsLabel: "Downloads: {count}",
+  detailTabsLabel: "Plugin detail views",
+  detailTabOverview: "Overview",
+  detailTabChangelog: "Changelog",
+  changelogNewBadge: "New",
+  changelogCurrentBadge: "Installed",
+  changelogViewRelease: "View release on GitHub",
   screenshotsTitle: "Screenshots",
   screenshotAlt: "{name} screenshot {index}",
   screenshotPreviewLabel: "Preview screenshot {index} of {total}",
@@ -417,7 +453,15 @@ export const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze
 });
 
 export const desktopExtensionsChinese: DesktopExtensionsMessages = Object.freeze({
+  subtitle: "为 Codex Desktop 与 CH Web 打造的主题、挂件、独立页面与效率工具。",
   moreActions: "更多操作",
+  filterButton: "筛选",
+  tabAll: "全部",
+  sectionFeatured: "精选推荐",
+  sectionCommunity: "社区扩展",
+  sectionInstalled: "已安装",
+  refreshMarket: "刷新市场目录",
+  platformWebOnlyShort: "仅 Web 端",
   contentLocaleLabel: "插件内容语言",
   contentLocaleFollowSystem: "跟随系统",
   contentLocaleZh: "简体中文",
@@ -437,16 +481,16 @@ export const desktopExtensionsChinese: DesktopExtensionsMessages = Object.freeze
   ]),
   createPromptLabel: "发给 AI 的提示词（可直接编辑后复制）",
   createPromptTemplate: [
-    "请先阅读并严格遵循 codexhost 官方插件开发规范（Skill）：",
+    "请先阅读 codexhost 插件开发规范：",
     "https://raw.githubusercontent.com/BytePioneer-AI/codex-host/main/.agents/skills/codexhost-add-desktop-extension/SKILL.md",
     "",
-    "帮我开发一个 codexhost 统一插件（manifestVersion: 2），需求如下：",
+    "帮我开发一个 codexhost 插件（manifestVersion: 2），需求如下：",
     "【在这里描述你想做的插件功能，例如：带悬浮计时挂件的独立页面】",
     "",
     "要求：",
-    "1. 提供根级 manifest.json（manifestVersion: 2），补齐中英文 name、description、Markdown 格式 details、categories，以及可选的 settingsSchema、icon 和 screenshots；",
-    "2. 独立页面用 page，主页面挂件用 widget。各入口用同一份 .mjs 在 Desktop 和 Web 运行，导出 mount(root, api)，支持可选 CSS、--cx-page-* 主题变量和相对 .mjs 导入（如 ../shared/timer.mjs）。挂件只在交互区域使用 pointer-events: auto。按需声明 desktop、web 或 backend；",
-    "3. 打包为 .zip（manifest.json 位于包根），说明如何从 Desktop「设置 → 插件」或 Web 一级目录「插件 → 插件中心」导入并启用，以及如何发布到 GitHub。Web 还可从该侧栏专区打开已启用的独立页面。",
+    "1. 提供根级 manifest.json（manifestVersion: 2），补齐中英文 name、description、Markdown 格式 details、categories，以及可选的 settingsSchema（无需设置表单时省略）、icon 和 screenshots；",
+    "2. 独立页面用 page，主页面挂件用 widget。各入口用同一份 .mjs 在 Desktop 和 Web 运行，导出 mount(root, api)，支持可选 CSS、--cx-page-* 主题变量和相对 .mjs 导入（如 ../shared/timer.mjs）。挂件只在交互区域使用 pointer-events: auto。按需声明 desktop、web（支持 dom/session/threads/navigate/harnesses/tabIcon）或 backend（支持 ctx.activity/harnesses/windows）；",
+    "3. 打包为 .zip（manifest.json 位于包根），说明如何在 Desktop「设置 → 插件」或 Web「插件」工作区通过本地目录或 .zip 导入并启用，以及如何发布附带 .zip 资产与更新说明的 GitHub Release。在 Web 中，可从插件工作区顶部的切页栏打开已启用的独立页面。",
   ].join("\n"),
   createCopyPrompt: "复制提示词",
   createPromptCopied: "已复制",
@@ -493,7 +537,7 @@ export const desktopExtensionsChinese: DesktopExtensionsMessages = Object.freeze
   pageLoadFailed: "{message}",
   pageClosedDisabled: "插件已被禁用或卸载，已关闭独立页面。",
   pageNoBackend: "插件“{id}”未声明后台服务。",
-  searchPlaceholder: "搜索名称、作者、分类或描述…",
+  searchPlaceholder: "搜索插件…",
   searchLabel: "搜索插件",
   clearSearch: "清除搜索",
   noMatchesTitle: "未找到匹配的插件",
@@ -520,6 +564,7 @@ export const desktopExtensionsChinese: DesktopExtensionsMessages = Object.freeze
   updating: "更新中…",
   updateToVersion: "更新到 v{version}",
   installedBadge: "已安装",
+  installedDisabledBadge: "已安装 · 未启用",
   uninstall: "卸载",
   uninstalling: "卸载中…",
   uninstallConfirmPrompt: "确认卸载此插件？",
@@ -533,7 +578,10 @@ export const desktopExtensionsChinese: DesktopExtensionsMessages = Object.freeze
     "可点击刷新获取最新目录，或通过 GitHub、本地 .zip 包或本地目录导入。",
   marketplaceFallbackNotice: "远端市场目录暂不可达。你仍可通过 GitHub、ZIP 或本地目录安装插件。",
   marketplaceLoadFailed: "无法加载插件市场：{message}",
-  installedSuccess: "已安装“{name}”（v{version}），可按需开启。",
+  installedSuccess: "已安装并启用“{name}”（v{version}）。",
+  installedSlotConflict:
+    "已安装“{name}”（v{version}），但因与 {other} 存在 Desktop 槽位冲突暂未启用，请先禁用 {other} 后再启用。",
+  installedDisabled: "已安装“{name}”（v{version}），当前未启用，可前往「已安装」查看或手动启用。",
   updatedSuccess: "已将“{name}”更新至 v{version}。",
   uninstalledSuccess: "已卸载“{name}”。",
   installFailed: "安装插件失败：{message}",
@@ -544,6 +592,12 @@ export const desktopExtensionsChinese: DesktopExtensionsMessages = Object.freeze
   authorBy: "作者：{author}",
   githubRepository: "GitHub 仓库",
   downloadsLabel: "下载量：{count}",
+  detailTabsLabel: "插件详情视图",
+  detailTabOverview: "详情",
+  detailTabChangelog: "更新日志",
+  changelogNewBadge: "新版本",
+  changelogCurrentBadge: "当前版本",
+  changelogViewRelease: "在 GitHub 查看 Release",
   screenshotsTitle: "界面预览",
   screenshotAlt: "{name} 截图 {index}",
   screenshotPreviewLabel: "预览第 {index} 张截图（共 {total} 张）",

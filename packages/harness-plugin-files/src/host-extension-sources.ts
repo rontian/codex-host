@@ -1,15 +1,21 @@
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import path from "node:path";
 import {
   DESKTOP_EXTENSION_ASSET_MAX_BYTES,
+  DESKTOP_EXTENSION_ICON_MAX_BYTES,
+  DESKTOP_EXTENSION_SCREENSHOT_MAX_BYTES,
   HOST_EXTENSION_CATALOG_MIRROR_URL,
   HOST_EXTENSION_CATALOG_URL,
   HOST_EXTENSION_ZIP_MAX_BYTES,
   desktopExtensionHttpUrlSchema,
+  desktopExtensionZipUrlSchema,
   hostExtensionCatalogSchema,
   hostExtensionIdSchema,
   hostExtensionInstallSourceSchema,
+  hostExtensionProvenanceSchema,
   hostExtensionResourcePathSchema,
+  hostExtensionsCatalogResultSchema,
   type HostExtensionInstallSource,
   type HostExtensionProvenance,
   type HostExtensionsCatalogResult,
@@ -23,9 +29,11 @@ import { readExtensionZip } from "./extension-zip.js";
 import { stageHostExtension, type HostExtensionCommitExpectation } from "./host-extension-files.js";
 import { privateExtensionDirectory, readHostFile, utf8 } from "./host-extension-io.js";
 import { readLocalHostPackage, sha256 } from "./host-extension-package.js";
+import { renameWithWindowsRetry } from "./rename-with-windows-retry.js";
 
 const TTL = 5 * 60 * 1000;
 const STALE_FALLBACK_MAX_AGE_MS = 30 * 60 * 1000;
+const DISK_CATALOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const CATALOG_TIMEOUT_MS = 12_000;
 const CATALOG_RETRIES = 1;
 const GITHUB_RELEASE_TIMEOUT_MS = 15_000;
@@ -33,7 +41,84 @@ const GITHUB_RELEASE_RETRIES = 1;
 const ZIP_TIMEOUT_MS = 60_000;
 const ZIP_IDLE_TIMEOUT_MS = 15_000;
 const ZIP_RETRIES = 2;
+const ICON_TIMEOUT_MS = 12_000;
+const ICON_RETRIES = 1;
+const ICON_MEMORY_LIMIT = 200;
+const SCREENSHOT_TIMEOUT_MS = 15_000;
+const SCREENSHOT_RETRIES = 1;
+const SCREENSHOT_MEMORY_LIMIT = 64;
+const IMAGE_FAIL_BACKOFF_MS = 60_000;
+const STATS_MAX_BYTES = 256 * 1024;
+const STATS_TIMEOUT_MS = 2_000;
+const STATS_INLINE_GRACE_MS = 600;
 const httpsDownload = (url: URL) => url.protocol === "https:" && !url.username && !url.password;
+
+function isPrivateOrLoopbackIPv4(a: number, b: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function parseIPv6Groups(host: string): number[] | null {
+  let normalized = host;
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes(".")) {
+    const ipv4Parts = normalized
+      .slice(lastColon + 1)
+      .split(".")
+      .map(Number);
+    if (ipv4Parts.length !== 4 || ipv4Parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255))
+      return null;
+    const high = ((ipv4Parts[0]! << 8) | ipv4Parts[1]!).toString(16);
+    const low = ((ipv4Parts[2]! << 8) | ipv4Parts[3]!).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${high}:${low}`;
+  }
+  const parts = normalized.split("::");
+  if (parts.length > 2) return null;
+  const parseSide = (side: string) =>
+    side ? side.split(":").map((segment) => Number.parseInt(segment, 16)) : [];
+  const left = parseSide(parts[0]!);
+  const right = parts.length === 2 ? parseSide(parts[1]!) : [];
+  if ([...left, ...right].some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
+  if (parts.length === 1) return left.length === 8 ? left : null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function isPrivateOrLoopbackHostname(rawHostname: string): boolean {
+  const unbracketed =
+    rawHostname.startsWith("[") && rawHostname.endsWith("]")
+      ? rawHostname.slice(1, -1)
+      : rawHostname;
+  const host = unbracketed.toLowerCase().replace(/\.+$/u, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost")) return true;
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) {
+    const octets = host.split(".").map(Number);
+    return octets.length !== 4 || isPrivateOrLoopbackIPv4(octets[0]!, octets[1]!);
+  }
+  if (ipVersion === 6) {
+    const groups = parseIPv6Groups(host);
+    if (!groups) return true;
+    const isZeroPrefix7 = groups.slice(0, 7).every((g) => g === 0);
+    if (isZeroPrefix7 && (groups[7] === 0 || groups[7] === 1)) return true;
+    if ((groups[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7
+    if ((groups[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10
+    if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+      return isPrivateOrLoopbackIPv4(groups[6]! >> 8, groups[6]! & 0xff);
+    }
+  }
+  return false;
+}
+
+const publicHttpsDownload = (url: URL) =>
+  httpsDownload(url) && !isPrivateOrLoopbackHostname(url.hostname);
 const githubDownload = (url: URL) =>
   httpsDownload(url) &&
   [
@@ -47,11 +132,242 @@ let cache: { result: HostExtensionsCatalogResult; expires: number; staleUntil: n
 let pending: { forceRefresh: boolean; promise: Promise<HostExtensionsCatalogResult> } | undefined;
 let catalogGeneration = 0;
 let cacheWrittenGeneration = 0;
+let lastKnownDownloadStats:
+  { url: string; downloads: ReadonlyMap<string, number>; expires: number } | undefined;
 
-const PRIMARY_GRACE_MS = 1_500;
-const PRIMARY_FORCE_REFRESH_GRACE_MS = 3_000;
-const STATS_MAX_BYTES = 256 * 1024;
-const STATS_TIMEOUT_MS = 2_000;
+export type CatalogIconMimeType = "image/png" | "image/jpeg" | "image/webp";
+export interface CachedCatalogIcon {
+  readonly mimeType: CatalogIconMimeType;
+  readonly bytes: Buffer;
+}
+export type CachedCatalogScreenshot = CachedCatalogIcon;
+
+const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const JPEG_SIG = Buffer.from([0xff, 0xd8, 0xff]);
+const RIFF_SIG = Buffer.from("RIFF");
+const WEBP_SIG = Buffer.from("WEBP");
+const ALLOWED_CATALOG_IMAGE_CONTENT_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "application/octet-stream",
+]);
+
+function isAllowedCatalogImageContentType(contentType: string | null): boolean {
+  if (!contentType) return true;
+  const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase();
+  return !mediaType || ALLOWED_CATALOG_IMAGE_CONTENT_TYPES.has(mediaType);
+}
+
+function detectRasterMimeType(bytes: Buffer): CatalogIconMimeType | null {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(PNG_SIG)) return "image/png";
+  if (bytes.length >= 3 && bytes.subarray(0, 3).equals(JPEG_SIG)) return "image/jpeg";
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).equals(RIFF_SIG) &&
+    bytes.subarray(8, 12).equals(WEBP_SIG)
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function createCatalogImageCache({
+  cacheSubdir,
+  maxBytes,
+  memoryLimit,
+  label,
+  timeoutMs,
+  retries,
+  allowContentType,
+}: {
+  cacheSubdir: string;
+  maxBytes: number;
+  memoryLimit: number;
+  label: "icon" | "screenshot";
+  timeoutMs: number;
+  retries: number;
+  allowContentType?: ((contentType: string | null) => boolean) | undefined;
+}) {
+  const memoryCache = new Map<string, CachedCatalogIcon>();
+  const pendingDownloads = new Map<string, Promise<CachedCatalogIcon>>();
+  const retryAt = new Map<string, number>();
+
+  const remember = (hash: string, image: CachedCatalogIcon): CachedCatalogIcon => {
+    memoryCache.delete(hash);
+    memoryCache.set(hash, image);
+    if (memoryCache.size > memoryLimit) {
+      const oldest = memoryCache.keys().next().value;
+      if (oldest !== undefined) memoryCache.delete(oldest);
+    }
+    return image;
+  };
+
+  return async function fetchCachedImage({
+    dataDir,
+    url,
+    signal,
+  }: {
+    dataDir: string;
+    url: string;
+    signal?: AbortSignal | undefined;
+  }): Promise<CachedCatalogIcon> {
+    const parsedUrl = desktopExtensionHttpUrlSchema.safeParse(url);
+    if (!parsedUrl.success) {
+      throw new ExtensionDownloadError("Expected a credential-free HTTP(S) URL");
+    }
+    const targetUrl = new URL(parsedUrl.data);
+    if (!httpsDownload(targetUrl)) {
+      throw new ExtensionDownloadError(`Catalog ${label} must use HTTPS`);
+    }
+    if (isPrivateOrLoopbackHostname(targetUrl.hostname)) {
+      throw new ExtensionDownloadError("Unsafe download URL");
+    }
+    const hash = sha256(Buffer.from(targetUrl.href, "utf8"));
+    const memoryHit = memoryCache.get(hash);
+    if (memoryHit) {
+      return remember(hash, memoryHit);
+    }
+
+    const diskFile = path.join(dataDir, "cache", cacheSubdir, `${hash}.img`);
+    const diskInfo = await stat(diskFile).catch(() => undefined);
+    if (diskInfo?.isFile() && diskInfo.size > 0 && diskInfo.size <= maxBytes) {
+      const diskBytes = await readFile(diskFile).catch(() => undefined);
+      if (diskBytes && diskBytes.length <= maxBytes) {
+        const mimeType = detectRasterMimeType(diskBytes);
+        if (mimeType) {
+          return remember(hash, { mimeType, bytes: diskBytes });
+        }
+      }
+    }
+
+    const retryUntil = retryAt.get(hash);
+    if (retryUntil !== undefined && Date.now() < retryUntil) {
+      throw new ExtensionDownloadError(`Catalog ${label} temporarily unavailable`);
+    }
+
+    let flight = pendingDownloads.get(hash);
+    if (!flight) {
+      const created: Promise<CachedCatalogIcon> = (async (): Promise<CachedCatalogIcon> => {
+        try {
+          const bytes = await downloadExtensionBytes(
+            targetUrl.href,
+            maxBytes,
+            { accept: "image/webp,image/png,image/jpeg,*/*;q=0.5" },
+            {
+              allowUrl: publicHttpsDownload,
+              allowContentType,
+              timeoutMs,
+              retries,
+            },
+          );
+          const mimeType = detectRasterMimeType(bytes);
+          if (!mimeType) {
+            throw new ExtensionDownloadError(`Unsupported catalog ${label} image signature`);
+          }
+          retryAt.delete(hash);
+          const entry = remember(hash, { mimeType, bytes });
+          await atomicWriteFile(diskFile, bytes).catch(() => undefined);
+          return entry;
+        } catch (error) {
+          retryAt.set(hash, Date.now() + IMAGE_FAIL_BACKOFF_MS);
+          throw error;
+        }
+      })().finally(() => {
+        if (pendingDownloads.get(hash) === created) pendingDownloads.delete(hash);
+      });
+      created.catch(() => undefined);
+      pendingDownloads.set(hash, created);
+      flight = created;
+    }
+
+    return raceWithSignal(flight, signal);
+  };
+}
+
+const fetchCatalogIconImage = createCatalogImageCache({
+  cacheSubdir: "extension-icons",
+  maxBytes: DESKTOP_EXTENSION_ICON_MAX_BYTES,
+  memoryLimit: ICON_MEMORY_LIMIT,
+  label: "icon",
+  timeoutMs: ICON_TIMEOUT_MS,
+  retries: ICON_RETRIES,
+});
+
+const fetchCatalogScreenshotImage = createCatalogImageCache({
+  cacheSubdir: "extension-screenshots",
+  maxBytes: DESKTOP_EXTENSION_SCREENSHOT_MAX_BYTES,
+  memoryLimit: SCREENSHOT_MEMORY_LIMIT,
+  label: "screenshot",
+  timeoutMs: SCREENSHOT_TIMEOUT_MS,
+  retries: SCREENSHOT_RETRIES,
+  allowContentType: isAllowedCatalogImageContentType,
+});
+
+async function atomicWriteFile(filePath: string, data: Buffer | string): Promise<void> {
+  const dir = path.dirname(filePath);
+  const tempPath = `${filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(tempPath, data);
+    await renameWithWindowsRetry(tempPath, filePath);
+  } catch {
+    await unlink(tempPath).catch(() => undefined);
+  }
+}
+
+function catalogDiskCachePath(dataDir: string): string {
+  return path.join(dataDir, "cache", "host-extension-catalog.v2.json");
+}
+
+async function readDiskCatalogCache(
+  dataDir: string,
+): Promise<HostExtensionsCatalogResult | undefined> {
+  try {
+    const raw = await readFile(catalogDiskCachePath(dataDir), "utf8");
+    const parsed = hostExtensionsCatalogResultSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) return undefined;
+    const fetchedAtMs = Date.parse(parsed.data.fetchedAt);
+    if (Number.isFinite(fetchedAtMs) && Date.now() - fetchedAtMs > DISK_CATALOG_MAX_AGE_MS) {
+      return undefined;
+    }
+    return parsed.data;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeDiskCatalogCache(
+  dataDir: string | undefined,
+  result: HostExtensionsCatalogResult,
+): Promise<void> {
+  if (!dataDir) return;
+  await atomicWriteFile(catalogDiskCachePath(dataDir), JSON.stringify(result));
+}
+
+export async function fetchCachedCatalogIcon({
+  dataDir,
+  iconUrl,
+  signal,
+}: {
+  dataDir: string;
+  iconUrl: string;
+  signal?: AbortSignal | undefined;
+}): Promise<CachedCatalogIcon> {
+  return fetchCatalogIconImage({ dataDir, url: iconUrl, signal });
+}
+
+export async function fetchCachedCatalogScreenshot({
+  dataDir,
+  screenshotUrl,
+  signal,
+}: {
+  dataDir: string;
+  screenshotUrl: string;
+  signal?: AbortSignal | undefined;
+}): Promise<CachedCatalogScreenshot> {
+  return fetchCatalogScreenshotImage({ dataDir, url: screenshotUrl, signal });
+}
 
 function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -77,13 +393,6 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
 function catalogGeneratedAtMs(result: HostExtensionsCatalogResult): number {
   const parsed = Date.parse(result.generatedAt);
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function pickFresherCatalog(
-  primary: HostExtensionsCatalogResult,
-  mirror: HostExtensionsCatalogResult,
-): HostExtensionsCatalogResult {
-  return catalogGeneratedAtMs(mirror) > catalogGeneratedAtMs(primary) ? mirror : primary;
 }
 
 async function fetchCatalogFrom(
@@ -113,7 +422,10 @@ async function fetchCatalogFrom(
   };
 }
 
-async function raceCatalog(forceRefresh: boolean): Promise<HostExtensionsCatalogResult> {
+async function raceCatalog(
+  forceRefresh: boolean,
+  onPrimaryFresher?: (result: HostExtensionsCatalogResult) => void,
+): Promise<HostExtensionsCatalogResult> {
   const primaryController = new AbortController();
   const mirrorController = new AbortController();
   const primaryPromise = fetchCatalogFrom(
@@ -139,26 +451,25 @@ async function raceCatalog(forceRefresh: boolean): Promise<HostExtensionsCatalog
       mirrorController.abort();
       return first.result;
     }
-    const graceMs = forceRefresh ? PRIMARY_FORCE_REFRESH_GRACE_MS : PRIMARY_GRACE_MS;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const primaryWithinGrace = await Promise.race([
-      primaryPromise.catch(() => undefined),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), graceMs);
-      }),
-    ]).finally(() => {
-      if (timer !== undefined) clearTimeout(timer);
-    });
-    if (primaryWithinGrace) {
-      return pickFresherCatalog(primaryWithinGrace, first.result);
+    // Mirror responded first: return immediately without blocking on primary,
+    // and let primary finish in the background to refresh cache if newer.
+    if (onPrimaryFresher) {
+      void primaryPromise.then(
+        (primaryResult) => {
+          if (catalogGeneratedAtMs(primaryResult) > catalogGeneratedAtMs(first.result)) {
+            onPrimaryFresher(primaryResult);
+          }
+        },
+        () => undefined,
+      );
+    } else {
+      primaryController.abort();
     }
-    primaryController.abort();
     return first.result;
   } catch (cause) {
-    throw new Error("Host extension catalog unavailable", { cause });
-  } finally {
     primaryController.abort();
     mirrorController.abort();
+    throw new Error("Host extension catalog unavailable", { cause });
   }
 }
 
@@ -216,55 +527,148 @@ function mergeLiveDownloadStats(
   };
 }
 
+function startCatalogFetch(
+  forceRefresh: boolean,
+  dataDir: string | undefined,
+): Promise<HostExtensionsCatalogResult> {
+  if (pending && (!forceRefresh || pending.forceRefresh)) {
+    return pending.promise;
+  }
+  const generation = ++catalogGeneration;
+  const statsUrl = resolveHostExtensionStatsUrl();
+  const statsPromise = fetchLiveDownloadStats(statsUrl, forceRefresh);
+  const commitCache = (merged: HostExtensionsCatalogResult) => {
+    if (generation >= cacheWrittenGeneration) {
+      cacheWrittenGeneration = generation;
+      const now = Date.now();
+      cache = {
+        result: merged,
+        expires: now + TTL,
+        staleUntil: now + STALE_FALLBACK_MAX_AGE_MS,
+      };
+      void writeDiskCatalogCache(dataDir, merged);
+    }
+  };
+  const created = raceCatalog(forceRefresh, (fresherPrimary) => {
+    const knownStats =
+      statsUrl && lastKnownDownloadStats?.url === statsUrl
+        ? lastKnownDownloadStats.downloads
+        : undefined;
+    commitCache(mergeLiveDownloadStats(fresherPrimary, knownStats));
+  })
+    .then(async (catalog) => {
+      // Wait briefly for stats if already nearly ready; never block the catalog on a slow stats host.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const statsOutcome = await Promise.race([
+        statsPromise.then((downloads) => ({ settled: true as const, downloads })),
+        new Promise<{ settled: false }>((resolve) => {
+          timer = setTimeout(() => resolve({ settled: false }), STATS_INLINE_GRACE_MS);
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+
+      let initialDownloads: ReadonlyMap<string, number> | undefined;
+      if (statsOutcome.settled) {
+        if (statsOutcome.downloads && statsUrl) {
+          lastKnownDownloadStats = {
+            url: statsUrl,
+            downloads: statsOutcome.downloads,
+            expires: Date.now() + TTL,
+          };
+        }
+        initialDownloads = statsOutcome.downloads;
+      } else {
+        // Use previously known stats if fresh & not forceRefresh, and backfill once stats resolves.
+        if (
+          !forceRefresh &&
+          statsUrl &&
+          lastKnownDownloadStats?.url === statsUrl &&
+          Date.now() < lastKnownDownloadStats.expires
+        ) {
+          initialDownloads = lastKnownDownloadStats.downloads;
+        }
+        void statsPromise.then((lateDownloads) => {
+          if (!lateDownloads || !statsUrl) return;
+          lastKnownDownloadStats = {
+            url: statsUrl,
+            downloads: lateDownloads,
+            expires: Date.now() + TTL,
+          };
+          if (cache && generation >= cacheWrittenGeneration) {
+            const updated = mergeLiveDownloadStats(cache.result, lateDownloads);
+            cache = { ...cache, result: updated };
+            void writeDiskCatalogCache(dataDir, updated);
+          }
+        });
+      }
+
+      const merged = mergeLiveDownloadStats(catalog, initialDownloads);
+      commitCache(merged);
+      return merged;
+    })
+    .finally(() => {
+      if (pending?.promise === created) pending = undefined;
+    });
+  // Prevent unhandled rejections if every waiter aborts before the shared fetch settles.
+  created.catch(() => undefined);
+  pending = { forceRefresh, promise: created };
+  return created;
+}
+
 export async function fetchHostExtensionCatalog({
+  dataDir,
   forceRefresh = false,
   fallbackToCache = false,
+  staleWhileRevalidate = false,
   signal,
 }: {
+  dataDir?: string | undefined;
   forceRefresh?: boolean | undefined;
   fallbackToCache?: boolean | undefined;
+  staleWhileRevalidate?: boolean | undefined;
   signal?: AbortSignal | undefined;
 } = {}): Promise<HostExtensionsCatalogResult> {
   if (!forceRefresh && cache && Date.now() < cache.expires)
     return { ...structuredClone(cache.result), cached: true };
   if (signal?.aborted)
     throw new ExtensionDownloadError("Download aborted", { cause: signal.reason });
-  let request: Promise<HostExtensionsCatalogResult>;
-  if (pending && (!forceRefresh || pending.forceRefresh)) {
-    request = pending.promise;
-  } else {
-    const generation = ++catalogGeneration;
-    const created = Promise.all([
-      raceCatalog(forceRefresh),
-      fetchLiveDownloadStats(resolveHostExtensionStatsUrl(), forceRefresh),
-    ])
-      .then(([catalog, liveDownloads]) => {
-        const merged = mergeLiveDownloadStats(catalog, liveDownloads);
-        if (generation >= cacheWrittenGeneration) {
-          cacheWrittenGeneration = generation;
-          const now = Date.now();
-          cache = {
-            result: merged,
-            expires: now + TTL,
-            staleUntil: now + STALE_FALLBACK_MAX_AGE_MS,
-          };
-        }
-        return merged;
-      })
-      .finally(() => {
-        if (pending?.promise === created) pending = undefined;
-      });
-    // Prevent unhandled rejections if every waiter aborts before the shared fetch settles.
-    created.catch(() => undefined);
-    pending = { forceRefresh, promise: created };
-    request = created;
+
+  if (!forceRefresh && staleWhileRevalidate) {
+    const staleEntry =
+      cache && Date.now() <= cache.staleUntil
+        ? cache.result
+        : dataDir
+          ? await readDiskCatalogCache(dataDir)
+          : undefined;
+    if (staleEntry) {
+      const now = Date.now();
+      if (!cache) {
+        cache = {
+          result: staleEntry,
+          expires: now,
+          staleUntil: now + STALE_FALLBACK_MAX_AGE_MS,
+        };
+      }
+      void startCatalogFetch(false, dataDir);
+      return { ...structuredClone(staleEntry), cached: true, stale: true };
+    }
   }
+
+  const request = startCatalogFetch(forceRefresh, dataDir);
   try {
     const result = await raceWithSignal(request, signal);
     return structuredClone(result);
   } catch (error) {
-    if (fallbackToCache && !signal?.aborted && cache && Date.now() <= cache.staleUntil)
-      return { ...structuredClone(cache.result), cached: true };
+    if (fallbackToCache && !signal?.aborted) {
+      if (cache && Date.now() <= cache.staleUntil) {
+        return { ...structuredClone(cache.result), cached: true };
+      }
+      if (dataDir) {
+        const diskFallback = await readDiskCatalogCache(dataDir);
+        if (diskFallback) return { ...structuredClone(diskFallback), cached: true };
+      }
+    }
     throw error;
   }
 }
@@ -359,7 +763,10 @@ async function checkedLocalDirectory(file: string) {
 
 export interface HostExtensionPrepareOptions {
   dataDir: string;
-  source: HostExtensionInstallSource | { type: "zip"; zipBuffer: Buffer };
+  source:
+    | HostExtensionInstallSource
+    | { type: "zip"; zipBuffer: Buffer }
+    | { type: "pinnedUrl"; url: string; provenance: HostExtensionProvenance };
   /** Required for localZipPath. Set by the Host, never from RPC params. */
   localZipRoot?: string | undefined;
   expected?: { id: string; version?: string | undefined; sha256?: string | undefined } | undefined;
@@ -387,6 +794,19 @@ export async function prepareHostExtension({
       throw new Error("Extension ZIP exceeds 64 MiB");
     zip = Buffer.from(input.zipBuffer);
     source = { type: "zip" };
+  } else if (input.type === "pinnedUrl") {
+    if (!expected?.sha256)
+      throw new Error("Pinned extension URL requires an expected SHA-256 digest");
+    const parsedUrl = desktopExtensionZipUrlSchema.parse(input.url);
+    if (!httpsDownload(new URL(parsedUrl))) throw new Error("Pinned extension URL must use HTTPS");
+    source = hostExtensionProvenanceSchema.parse(input.provenance);
+    zip = await downloadExtensionBytes(parsedUrl, HOST_EXTENSION_ZIP_MAX_BYTES, undefined, {
+      signal,
+      allowUrl: httpsDownload,
+      timeoutMs: ZIP_TIMEOUT_MS,
+      idleTimeoutMs: ZIP_IDLE_TIMEOUT_MS,
+      retries: ZIP_RETRIES,
+    });
   } else {
     const checked = hostExtensionInstallSourceSchema.parse(input);
     switch (checked.type) {

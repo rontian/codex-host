@@ -15,6 +15,7 @@
  * its relative time and its trailing status line. Export discipline:
  * packages/client/AGENTS.md.
  */
+import { writeClipboard } from "@deepseek-ai/dsh-client-ui-primitives";
 import type {} from "@deepseek-ai/dsh-client-product-analytics/client";
 import type { Context } from "@deepseek-ai/cordis";
 import type { RemoteHostFacts } from "@deepseek-ai/dsh-api-remotes/client";
@@ -43,6 +44,10 @@ import {
   type ArchiveChildrenRequest,
   type ArchiveSessionInjected,
   type CopySessionLinkInjected,
+  type CopyWorkingDirectoryInjected,
+  type DeleteSessionDialogInjected,
+  type DeleteSessionInjected,
+  type DeleteSessionRequest,
   type ForkSessionInjected,
   type MarkSessionUnreadInjected,
   menuOpenStateFactory,
@@ -69,20 +74,31 @@ import {
   SessionArchiveConfirmDialog,
 } from "./session-actions/ArchiveSession.tsx";
 import { ArchiveChildrenDialog } from "./session-actions/ArchiveChildrenDialog.tsx";
+import { DeleteSessionDialog, DeleteSessionMenuItem } from "./session-actions/DeleteSession.tsx";
 import { derive } from "./session-actions/derived.ts";
 import {
   MoveThreadSectionDialog,
+  MoveThreadSectionDownMenuItem,
   MoveThreadSectionMenuItem,
+  MoveThreadSectionUpMenuItem,
+  RemoveFromThreadSectionMenuItem,
   type ThreadSectionMenuInjected,
   type ThreadSectionMoveInjected,
   type ThreadSectionMoveRequest,
 } from "./session-actions/MoveThreadSection.tsx";
+import { createSectionMoveCoordinator } from "./rows/section-dnd.ts";
+import {
+  ManageThreadSectionDialog,
+  type ThreadSectionManageInjected,
+  type ThreadSectionManageRequest,
+} from "./session-actions/ManageThreadSection.tsx";
 import { ForkSessionMenuItem } from "./session-actions/ForkSession.tsx";
 import {
   MarkChildThreadsReadMenuItem,
   MarkSessionUnreadMenuItem,
 } from "./session-actions/MarkSessionUnread.tsx";
 import { CopySessionLinkMenuItem } from "./session-actions/CopySessionLink.tsx";
+import { CopyWorkingDirectoryMenuItem } from "./session-actions/CopyWorkingDirectory.tsx";
 import {
   threadReferenceOf,
   threadReferenceUri,
@@ -92,7 +108,11 @@ import { RenameSessionMenuItem, SessionRenameDialog } from "./session-actions/Re
 import { RowActionToast } from "./session-actions/RowActionToast.tsx";
 import { WorkspacePicker } from "./WorkspacePicker.tsx";
 import { en, zh, type WorkspaceKey } from "./locales.ts";
-import { archiveCandidates, runningSubagentsInThreadSubtree } from "./thread-tree-catalog.ts";
+import {
+  archiveCandidates,
+  deleteCandidates,
+  runningSubagentsInThreadSubtree,
+} from "./thread-tree-catalog.ts";
 
 export { ReferenceSessionMenuItem } from "./session-actions/ReferenceSession.tsx";
 export type {
@@ -115,6 +135,9 @@ export type {
   UseMenuOpenState,
   WorkspaceBrowserInjected,
   SessionRowScheduleOwnerProps,
+  SidebarGroupRoomItem,
+  SidebarGroupRowOwnerProps,
+  SidebarGroupSectionOwnerProps,
   WorkspaceBrowserProps,
   WorkspacePickerInjected,
   WorkspacePickerProps,
@@ -158,6 +181,7 @@ export const inject = [
   "locale",
   "remote",
   "remote.directoryPicker",
+  "remote.session",
   "layout",
   "shortcuts",
   "configForms",
@@ -202,6 +226,7 @@ export function apply(ctx: Context): void {
     sessions,
     viewInstance.actions,
     notify,
+    ctx.remote.session,
   );
   const workspacePreferences = registerWorkspacePreferences(ctx);
   registerRecentNavigation(ctx, uiWorkspace, workspacePreferences);
@@ -248,6 +273,7 @@ export function apply(ctx: Context): void {
   const renameRequest = derive(shortcutControls.state, (state) => state.renameTarget);
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null);
   const archiveChildrenRequest = createSnapshotStore<ArchiveChildrenRequest | null>(null);
+  const deleteRequest = createSnapshotStore<DeleteSessionRequest | null>(null);
   const requestSessionRename = shortcutControls.rename;
   const unarchiveSession = (sessionId: SessionId): void => {
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
@@ -273,24 +299,74 @@ export function apply(ctx: Context): void {
               !row.blank &&
               row.origin !== "subagent" &&
               !row.projectionValues?.remoteHost &&
-              row.projectionValues?.harnessIdentity?.id === "codex",
+              Boolean(row.projectionValues?.harnessIdentity?.id),
           )
           .map((row) => row.id),
       ),
   );
   const threadSectionMove = createSnapshotStore<ThreadSectionMoveRequest | null>(null);
-  const threadSectionMenu = (): ThreadSectionMenuInjected => ({
-    hooks: { nativeThreads: nativeThreadIds, sectionWorkspace: workspaces.list },
-    requestMove: (request) => threadSectionMove.set(request),
-  });
-  const threadSectionDialog = (): ThreadSectionMoveInjected => ({
-    hooks: { threadSectionMove },
-    dismiss: () => threadSectionMove.set(null),
-    move: (sessionId, sectionId) => {
+  const scopedSessionIdsStore = createSnapshotStore<ReadonlySet<SessionId> | null>(null);
+  const archivedFilterSource = derive(
+    viewInstance,
+    (snapshot) => snapshot.archivedFilter ?? "default",
+  );
+  const sectionMoveCoordinator = createSectionMoveCoordinator({
+    execute: (sessionId, sectionId, beforeSessionId, expectedSourceSectionId) => {
       if (!workspaces.moveSessionToSection)
         return Promise.reject(new Error("Section moves are unavailable"));
-      return workspaces.moveSessionToSection(sessionId, sectionId);
+      return workspaces.moveSessionToSection(
+        sessionId,
+        sectionId,
+        beforeSessionId,
+        expectedSourceSectionId,
+      );
     },
+    onError: (reason) => {
+      notify({
+        kind: "sectionMoveFailed",
+        message: reason instanceof Error ? reason.message : String(reason),
+      });
+    },
+    onUnknown: () => notify({ kind: "sectionMoveUnknown" }),
+  });
+  const threadSectionMenu = (): ThreadSectionMenuInjected => ({
+    hooks: {
+      nativeThreads: nativeThreadIds,
+      sectionWorkspace: workspaces.list,
+      sectionSessions: sessions.list,
+      scopedSessionIds: scopedSessionIdsStore,
+      archivedFilter: archivedFilterSource,
+      movingSectionSessions: sectionMoveCoordinator.movingSessionIds,
+    },
+    requestMove: (request) => threadSectionMove.set(request),
+    moveSession: (payload) => sectionMoveCoordinator.move(payload),
+  });
+  const threadSectionDialog = (): ThreadSectionMoveInjected => ({
+    hooks: {
+      threadSectionMove,
+      sectionWorkspace: workspaces.list,
+      movingSectionSessions: sectionMoveCoordinator.movingSessionIds,
+    },
+    dismiss: () => threadSectionMove.set(null),
+    move: (payload) => sectionMoveCoordinator.move(payload, { notifyOnError: false }),
+  });
+  const threadSectionManage = createSnapshotStore<ThreadSectionManageRequest | null>(null);
+  const threadSectionManageDialog = (): ThreadSectionManageInjected => ({
+    hooks: { threadSectionManage },
+    dismiss: () => threadSectionManage.set(null),
+    createSection: async (name) => {
+      if (!workspaces.createThreadSection) throw new Error("Section management is unavailable");
+      return workspaces.createThreadSection(name);
+    },
+    updateSection: async (sectionId, name) => {
+      if (!workspaces.updateThreadSection) throw new Error("Section management is unavailable");
+      return workspaces.updateThreadSection(sectionId, name);
+    },
+    deleteSection: async (sectionId) => {
+      if (!workspaces.deleteThreadSection) throw new Error("Section management is unavailable");
+      return workspaces.deleteThreadSection(sectionId);
+    },
+    notifySyncPending: () => notify({ kind: "sectionSyncPending" }),
   });
   const pinInjected = (): PinSessionInjected => ({
     hooks: { pinned: pinnedSet, archived: archivedSet },
@@ -397,6 +473,41 @@ export function apply(ctx: Context): void {
     },
     stopAndArchiveSession: (sessionId, children = []) => runArchive(sessionId, children, true),
   });
+  const deleteInjected = (): DeleteSessionInjected => ({
+    requestSessionDelete: (sessionId) => {
+      const list = sessions.list.getSnapshot();
+      const summary = list.byId[sessionId];
+      deleteRequest.set({
+        sessionId,
+        title: summary?.displayTitle ?? sessionId,
+        running: summary?.running === true,
+        children: deleteCandidates(list, sessionId),
+      });
+    },
+  });
+  const deleteDialogInjected = (): DeleteSessionDialogInjected => ({
+    hooks: { deleteRequest },
+    dismiss: () => {
+      deleteRequest.set(null);
+    },
+    deleteSession: async (request, includeChildren) => {
+      let failedChildren = 0;
+      if (includeChildren) {
+        for (const child of request.children) {
+          try {
+            await uiWorkspace.deleteSession(child.id);
+          } catch {
+            failedChildren++;
+          }
+        }
+      }
+      await uiWorkspace.deleteSession(request.sessionId);
+      notify({
+        kind: "deleted",
+        ...(failedChildren > 0 ? { failedChildren } : {}),
+      });
+    },
+  });
   const markUnreadInjected = (): MarkSessionUnreadInjected => ({
     hooks: { archived: archivedSet },
     markCompletionUnread: (sessionId) => ctx.uiSession.markCompletionUnread(sessionId),
@@ -420,19 +531,23 @@ export function apply(ctx: Context): void {
         });
     },
   });
+  const copyWorkingDirectory = (cwd: string): void => {
+    if (cwd.trim() === "") return;
+    void writeClipboard(cwd).then((copied) => {
+      notify({ kind: copied ? "workingDirectoryCopied" : "workingDirectoryCopyFailed" });
+    });
+  };
+  const copyWorkingDirectoryInjected = (): CopyWorkingDirectoryInjected => ({
+    copyWorkingDirectory,
+  });
   const copySessionLinkInjected = (): CopySessionLinkInjected => ({
     copySessionLink: (sessionId) => {
       const session = sessions.list.getSnapshot().byId[sessionId];
       const reference = session === undefined ? undefined : threadReferenceOf(session);
       if (reference === undefined) return;
-      void (async () => {
-        try {
-          await navigator.clipboard.writeText(threadReferenceUri(reference));
-          notify({ kind: "sessionLinkCopied" });
-        } catch {
-          notify({ kind: "sessionLinkCopyFailed" });
-        }
-      })();
+      void writeClipboard(threadReferenceUri(reference)).then((copied) => {
+        notify({ kind: copied ? "sessionLinkCopied" : "sessionLinkCopyFailed" });
+      });
     },
   });
   const renameInjected = (): RenameSessionInjected => ({ requestSessionRename });
@@ -458,6 +573,7 @@ export function apply(ctx: Context): void {
       uiWorkspace.startSession(workspaceId);
     },
     open: openSession,
+    copyWorkingDirectory,
     markCompletionsRead: (sessionIds) => {
       ctx.get("uiSession")?.markCompletionsRead(sessionIds);
     },
@@ -488,6 +604,18 @@ export function apply(ctx: Context): void {
       await uiWorkspace.unarchiveSession(sessionId);
     },
     createWorkspace: (input) => workspaces.create(input),
+    requestManageThreadSection:
+      workspaces.createThreadSection &&
+      workspaces.updateThreadSection &&
+      workspaces.deleteThreadSection
+        ? (request) => threadSectionManage.set(request)
+        : undefined,
+    moveSessionToSection: workspaces.moveSessionToSection
+      ? (payload) => sectionMoveCoordinator.move(payload)
+      : undefined,
+    setScopedSessionIds: (ids) => {
+      scopedSessionIdsStore.set(ids);
+    },
     requestSearch: shortcutControls.search,
     requestAddWorkspace: shortcutControls.add,
     closeAddWorkspace: shortcutControls.closeAdd,
@@ -501,6 +629,9 @@ export function apply(ctx: Context): void {
       hostInfo,
       workspaceShortcuts: shortcutControls.state,
       shortcuts: ctx.shortcuts.catalog,
+      nativeThreads: nativeThreadIds,
+      movingSectionSessions: sectionMoveCoordinator.movingSessionIds,
+      groupRooms: uiWorkspace.groupRooms,
     },
   });
   const pickerInjected = (): WorkspacePickerInjected => ({
@@ -526,7 +657,10 @@ export function apply(ctx: Context): void {
             },
           },
           "sidebar.workspaces.session.row.action": { kind: "list", scope: "root" },
+          "sidebar.workspaces.groups.section": { kind: "single", scope: "root" },
+          "sidebar.workspaces.groups.row": { kind: "single", scope: "root" },
           "sidebar.session.row.identity": { kind: "list", scope: "root" },
+          "sidebar.session.row.titlePrefix": { kind: "list", scope: "root" },
           "sidebar.session.row.leading": { kind: "list", scope: "root" },
           "sidebar.session.row.hover": { kind: "list", scope: "root" },
         },
@@ -561,6 +695,36 @@ export function apply(ctx: Context): void {
         inject: threadSectionMenu,
       },
       MoveThreadSectionMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "remove-from-section",
+        order: 155,
+        locale: NS,
+        inject: threadSectionMenu,
+      },
+      RemoveFromThreadSectionMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "move-section-up",
+        order: 160,
+        locale: NS,
+        inject: threadSectionMenu,
+      },
+      MoveThreadSectionUpMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "move-section-down",
+        order: 165,
+        locale: NS,
+        inject: threadSectionMenu,
+      },
+      MoveThreadSectionDownMenuItem,
     );
     yield ctx.slots.register(
       {
@@ -614,12 +778,32 @@ export function apply(ctx: Context): void {
     yield ctx.slots.register(
       {
         name: "sidebar.workspaces.session.menu.item",
+        id: "copy-working-directory",
+        order: 360,
+        locale: NS,
+        inject: copyWorkingDirectoryInjected,
+      },
+      CopyWorkingDirectoryMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
         id: "archive",
         order: 400,
         locale: NS,
         inject: archiveInjected,
       },
       ArchiveSessionMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "delete",
+        order: 500,
+        locale: NS,
+        inject: deleteInjected,
+      },
+      DeleteSessionMenuItem,
     );
   });
   ctx.slots.inject("sidebar.workspaces.session.row.action", function* () {
@@ -659,6 +843,15 @@ export function apply(ctx: Context): void {
     yield ctx.slots.register(
       {
         name: "shell.overlay",
+        id: "workspace.manage-thread-section",
+        locale: NS,
+        inject: threadSectionManageDialog,
+      },
+      ManageThreadSectionDialog,
+    );
+    yield ctx.slots.register(
+      {
+        name: "shell.overlay",
         id: "workspace.session-rename",
         locale: NS,
         inject: renameDialogInjected,
@@ -682,6 +875,15 @@ export function apply(ctx: Context): void {
         inject: chooseArchiveScope,
       },
       ArchiveChildrenDialog,
+    );
+    yield ctx.slots.register(
+      {
+        name: "shell.overlay",
+        id: "workspace.delete-session",
+        locale: NS,
+        inject: deleteDialogInjected,
+      },
+      DeleteSessionDialog,
     );
     // The toast shares the browser's viewing store: it reads the archived
     // filter to drop the archived notice's filter action once rows are visible.

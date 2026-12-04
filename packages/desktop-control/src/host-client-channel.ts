@@ -6,6 +6,9 @@ import {
   clientChannelEventSchema,
   clientThreadSnapshotSchema,
   harnessInstallationRequestTimeoutMs,
+  GROUP_ROOMS_CAPABILITY,
+  THREAD_SECTION_CAPABILITY,
+  jsonRpcErrorSchema,
   type ClientChannelDescriptor,
   type ClientChannelCursor,
   type ClientChannelEvent,
@@ -117,6 +120,8 @@ export class HostClientChannel {
       if (!descriptor) throw new Error("Host unavailable");
       this.descriptor = descriptor;
       const url = new URL(`http://127.0.0.1:${descriptor.port}/v1/events`);
+      url.searchParams.set(THREAD_SECTION_CAPABILITY, "1");
+      url.searchParams.set(GROUP_ROOMS_CAPABILITY, "1");
       if (this.cursor) {
         url.searchParams.set("epoch", this.cursor.epoch);
         url.searchParams.set("after", String(this.cursor.sequence));
@@ -188,7 +193,8 @@ export class HostClientChannel {
     }
   }
   private async post<T>(route: string, body: unknown, timeoutMs = 120_000): Promise<T> {
-    if (this.stopped || !this.online)
+    const connection = this.controller;
+    if (this.stopped || !this.online || !connection || connection.signal.aborted)
       throw new Error("CH is disconnected; reconnect before submitting an operation");
     const generation = this.generation;
     let response: Response;
@@ -202,7 +208,7 @@ export class HostClientChannel {
           "content-type": "application/json",
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.any([connection.signal, AbortSignal.timeout(timeoutMs)]),
       });
       const parsed: unknown = await response.json();
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
@@ -220,12 +226,15 @@ export class HostClientChannel {
       throw Object.assign(new Error("Obsolete Host reply; resynchronize after reconnecting"), {
         code: -32094,
       });
-    if (value.error || !response.ok)
-      throw Object.assign(new Error(value.error?.message ?? "Host request failed"), {
-        code: value.error?.code ?? -32603,
+    if (Object.hasOwn(value, "error") && !Object.hasOwn(value, "result")) {
+      const error = jsonRpcErrorSchema.safeParse(value.error);
+      if (error.success)
+        throw Object.assign(new Error(error.data.message), { code: error.data.code });
+    }
+    if (!response.ok || Object.hasOwn(value, "error") || !Object.hasOwn(value, "result"))
+      throw Object.assign(new Error("Invalid Host reply; operation outcome may be unknown"), {
+        code: -32093,
       });
-    if (!Object.hasOwn(value, "result"))
-      throw new Error("Invalid Host reply; operation outcome may be unknown");
     return value.result as T;
   }
   request<T>(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<T> {

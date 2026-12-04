@@ -5,14 +5,35 @@ import {
   harnessConfigurationStateSchema,
 } from "@codexhost/shared-contracts";
 import { officialCodexModelRef } from "../official-codex-model-ref.js";
+import {
+  nativePermissionModeId,
+  nativePermissionSettingsMatch,
+} from "./native-permission-presets.js";
 
 const isRecord = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+export function nativeCollaborationMode(settings: JsonObject): "plan" | "default" | undefined {
+  const mode = isRecord(settings.collaborationMode) ? settings.collaborationMode.mode : undefined;
+  return mode === "plan" || mode === "default" ? mode : undefined;
+}
+
+export function nativeCollaborationSettingsMatch(requested: JsonObject, applied: JsonObject) {
+  const expected = requested.collaborationMode;
+  const actual = applied.collaborationMode;
+  return (
+    isRecord(expected) &&
+    isRecord(expected.settings) &&
+    isRecord(actual) &&
+    isRecord(actual.settings) &&
+    actual.mode === expected.mode &&
+    actual.settings.model === expected.settings.model &&
+    (actual.settings.reasoning_effort ?? null) === (expected.settings.reasoning_effort ?? null)
+  );
+}
+
 export function nativeThreadConfiguration(settings: JsonObject) {
-  const profile = isRecord(settings.activePermissionProfile)
-    ? settings.activePermissionProfile
-    : undefined;
+  const permissionModeId = nativePermissionModeId(settings);
   const effort = settings.effort ?? settings.reasoningEffort;
   return harnessConfigurationStateSchema.parse({
     ...(typeof settings.model === "string"
@@ -25,7 +46,7 @@ export function nativeThreadConfiguration(settings: JsonObject) {
         }
       : {}),
     ...(typeof effort === "string" ? { effectiveThinkingOptionId: effort } : {}),
-    ...(typeof profile?.id === "string" ? { effectivePermissionModeId: profile.id } : {}),
+    ...(permissionModeId ? { effectivePermissionModeId: permissionModeId } : {}),
   });
 }
 
@@ -35,6 +56,7 @@ export async function updateNativeThreadSettings(
   notifications: Set<(value: JsonValue) => void>,
   threadId: string,
   settings: JsonObject,
+  onConfirmed?: () => void,
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let listener: (value: JsonValue) => void = () => {};
@@ -59,6 +81,8 @@ export async function updateNativeThreadSettings(
       }
       // A preceding turn/start can still have a settings notification in flight.
       if (settings.model !== undefined && applied.model !== settings.model) return;
+      if (nativeCollaborationMode(settings) && !nativeCollaborationSettingsMatch(settings, applied))
+        return;
       if (settings.effort !== undefined && applied.effort !== settings.effort) return;
       if (Object.hasOwn(settings, "serviceTier")) {
         if (!(applied.serviceTier === null || typeof applied.serviceTier === "string")) {
@@ -67,12 +91,8 @@ export async function updateNativeThreadSettings(
         }
         if ((applied.serviceTier ?? "default") !== (settings.serviceTier ?? "default")) return;
       }
-      if (
-        settings.permissions !== undefined &&
-        (!isRecord(applied.activePermissionProfile) ||
-          applied.activePermissionProfile.id !== settings.permissions)
-      )
-        return;
+      if (!nativePermissionSettingsMatch(settings, applied)) return;
+      onConfirmed?.();
       resolve(applied);
     };
     notifications.add(listener);
@@ -84,7 +104,7 @@ export async function updateNativeThreadSettings(
       }),
       confirmed,
     ]);
-    return nativeThreadConfiguration(applied);
+    return applied;
   } finally {
     clearTimeout(timer);
     notifications.delete(listener);

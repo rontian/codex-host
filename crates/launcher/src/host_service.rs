@@ -122,6 +122,9 @@ fn options(arguments: &[String]) -> Result<Options, Box<dyn Error>> {
 }
 
 pub(super) fn clean(command: &mut Command) {
+    command
+        .env_remove(codexhost_platform::CODEX_DESKTOP_MANAGED_ENV)
+        .env_remove(codexhost_platform::CODEX_SERVICE_OWNER_ENV);
     let source = crate::installation_layout::current_executable_is_source_checkout_build();
     for (key, _) in env::vars_os() {
         let upper = key.to_string_lossy().to_ascii_uppercase();
@@ -134,6 +137,7 @@ pub(super) fn clean(command: &mut Command) {
         if upper == "CODEXHOST_WEB_SERVICE"
             || upper == "CODEXHOST_TRACE_SESSION_LIST"
             || upper == "CODEXHOST_EXTERNAL_CLIENT_PORT"
+            || upper == "CODEXHOST_CLAUDE_CODE_ENTRYPOINT"
         {
             continue;
         }
@@ -229,6 +233,44 @@ fn ensure(arguments: &[String], options: Options) -> Result<(), Box<dyn Error>> 
     result
 }
 
+fn serve_command(options: &Options, node_ready: &Path) -> Result<Command, Box<dyn Error>> {
+    let mut command = Command::new(&options.node);
+    clean(&mut command);
+    command
+        .current_dir(&options.data)
+        .arg("--disable-warning=UNDICI-EHPA")
+        .arg(node_entrypoint_path(&options.runtime))
+        .arg("--codexhost-shared-host")
+        .arg("--data")
+        .arg(&options.data)
+        .arg("--ready-file")
+        .arg(node_ready)
+        .args(&options.extras)
+        .env("CODEXHOST_DATA_DIR", &options.data)
+        .env("CODEXHOST_HOST_RUNTIME_PATH", &options.runtime)
+        .env("CODEXHOST_CLI_NODE_PATH", &options.node)
+        .env("CODEXHOST_HOST_NODE_PATH", &options.node)
+        .env("CODEXHOST_LAUNCHER_EXECUTABLE", env::current_exe()?)
+        .env("CODEXHOST_LAUNCHER_PID", std::process::id().to_string())
+        .env(
+            "CODEXHOST_RUNTIME_DESCRIPTOR_PATH",
+            crate::runtime_instance::default_descriptor_path()?,
+        )
+        .env("CODEXHOST_UPDATE_SERVICE", "1")
+        // Host-side fetch (for example voice transcription) follows the system proxy.
+        .envs(codexhost_platform::proxy_environment());
+    if let Some(shell) =
+        crate::installation_layout::InstalledResources::from_current_executable()?.desktop_shell
+    {
+        command.env("CODEXHOST_DESKTOP_SHELL_PATH", shell);
+    }
+    if let Some(path) = codexhost_platform::user_shell_path() {
+        command.env("PATH", path);
+    }
+    configure_background_command(&mut command);
+    Ok(command)
+}
+
 fn serve(mut options: Options) -> Result<(), Box<dyn Error>> {
     let ready = options
         .ready
@@ -249,40 +291,12 @@ fn serve(mut options: Options) -> Result<(), Box<dyn Error>> {
                 .into_owned(),
         );
     }
-    let _independent = codexhost_platform::register_independent_service()?;
+    let independent = codexhost_platform::register_independent_service()?;
     let node_ready = ready.with_extension("node");
-    let mut command = Command::new(&options.node);
-    clean(&mut command);
-    command
-        .current_dir(&options.data)
-        .arg("--disable-warning=UNDICI-EHPA")
-        .arg(node_entrypoint_path(&options.runtime))
-        .arg("--codexhost-shared-host")
-        .arg("--data")
-        .arg(&options.data)
-        .arg("--ready-file")
-        .arg(&node_ready)
-        .args(options.extras)
-        .env("CODEXHOST_DATA_DIR", &options.data)
-        .env("CODEXHOST_HOST_RUNTIME_PATH", &options.runtime)
-        .env("CODEXHOST_CLI_NODE_PATH", &options.node)
-        .env("CODEXHOST_HOST_NODE_PATH", &options.node)
-        .env("CODEXHOST_LAUNCHER_EXECUTABLE", env::current_exe()?)
-        .env("CODEXHOST_LAUNCHER_PID", std::process::id().to_string())
-        .env(
-            "CODEXHOST_RUNTIME_DESCRIPTOR_PATH",
-            crate::runtime_instance::default_descriptor_path()?,
-        )
-        .env("CODEXHOST_UPDATE_SERVICE", "1")
-        // Host-side fetch (for example voice transcription) follows the system proxy.
-        .envs(codexhost_platform::proxy_environment());
-    if let Some(shell) =
-        crate::installation_layout::InstalledResources::from_current_executable()?.desktop_shell
-    {
-        command.env("CODEXHOST_DESKTOP_SHELL_PATH", shell);
-    }
-    configure_background_command(&mut command);
+    let mut command = serve_command(&options, &node_ready)?;
+    independent.configure_managed_child_command(&mut command);
     let mut child = spawn_supervised(&mut command)?;
+    child.bind_to_service(&independent)?;
     let result = (|| -> Result<(), Box<dyn Error>> {
         let mut published = false;
         let mut started_update = None;
@@ -341,9 +355,9 @@ pub(super) fn wait_for_shutdown(
     let started = Instant::now();
     let mut escalated = false;
     loop {
-        match process_identity(target.id) {
-            Ok(current) if current.started_at_micros == target.started_at_micros => {}
-            Ok(_) | Err(PlatformError::NotFound(_)) => return Ok(()),
+        match codexhost_platform::observe_process_identity(target.id) {
+            Ok(Some(current)) if current.started_at_micros == target.started_at_micros => {}
+            Ok(_) => return Ok(()),
             Err(error) => return Err(error.into()),
         }
         if started.elapsed() >= timeout {
@@ -441,7 +455,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     // The detached supervisor must not inherit or reacquire the caller's lock:
     // ensure/restart retain it until that supervisor has published readiness.
     let _guard = match action {
-        "ensure" | "stop" | "restart" => {
+        "ensure" | "stop" | "restart" | "restart-existing" => {
             Some(lifecycle_lock(&options.data, "shared-host-lifecycle.lock")?)
         }
         _ => None,
@@ -450,7 +464,15 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         "ensure" => ensure(&arguments[1..], options),
         "serve" => serve(options),
         "stop" => stop(&options),
-        "restart" => {
+        "restart" | "restart-existing" => {
+            if action == "restart-existing" {
+                let Some((runtime, _)) = current_runtime(&options.data) else {
+                    return Ok(());
+                };
+                if runtime != options.runtime {
+                    return Err("The Shared Host belongs to another codexhost installation; restart it from that installation".into());
+                }
+            }
             crate::service_update::ensure_start_allowed(&options.data)?;
             stop(&options)?;
             let data = options.data.clone();

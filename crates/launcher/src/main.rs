@@ -15,12 +15,17 @@ mod desktop_shell;
 mod host_service;
 mod installation_layout;
 mod launch_preferences;
+mod loopback_http;
+mod macos_signing;
 mod native_harness_broker;
 mod runtime_instance;
 #[cfg(unix)]
 mod secure_storage;
 mod service_update;
 mod services;
+mod shortcut;
+mod ssh_askpass;
+mod ssh_handshake;
 mod startup_record;
 mod system_proxy_environment;
 mod web_service;
@@ -62,13 +67,13 @@ use codexhost_platform::{
     prompt_running_desktop, show_error_dialog, terminate_process_by_id,
 };
 use compatibility::{MAX_CONTROLLER_READINESS_LINE_BYTES, parse_controller_readiness_line};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use desktop_attachment::wait_for_host_chain;
 #[cfg(target_os = "windows")]
 use desktop_attachment::{
     HostChainWaitOutcome, endpoint_ready, publish_runtime_descriptor, stop_stale_launcher,
     wait_for_host_chain_outcome,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use desktop_attachment::{HostChainWaitOutcome, wait_for_host_chain_outcome};
 use desktop_attachment::{
     LauncherOwnership, RuntimeControl, acquire_launcher_ownership, allocate_runtime_control,
 };
@@ -163,6 +168,31 @@ impl Display for TransientAppxStartupError {
 #[cfg(target_os = "windows")]
 impl Error for TransientAppxStartupError {}
 
+#[cfg(target_os = "windows")]
+fn appx_startup_failure_hint() -> String {
+    let diagnostics = startup_record::default_record_path().map_or_else(
+        || r"%USERPROFILE%\.codexhost\diagnostics\launcher-startup-v1.json".to_owned(),
+        |path| path.display().to_string(),
+    );
+    format!(
+        "Codex Desktop packaged (AppX) activation keeps failing after a retry. Try running `codexhost launch --windows-direct` to bypass AppX activation, make sure Codex Desktop is not started with administrator privileges, and inspect {diagnostics} for details."
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn finalize_appx_startup_error(message: &str) -> String {
+    format!("{message}\n{}", appx_startup_failure_hint())
+}
+
+#[cfg(target_os = "windows")]
+fn finalize_startup_error(error: Box<dyn Error>, windows_direct: bool) -> Box<dyn Error> {
+    if !windows_direct && error.downcast_ref::<TransientAppxStartupError>().is_some() {
+        finalize_appx_startup_error(&error.to_string()).into()
+    } else {
+        error
+    }
+}
+
 const USAGE: &str = "usage:
   codexhost
   codexhost --help
@@ -172,13 +202,17 @@ const USAGE: &str = "usage:
   codexhost launch-prefs get --json
   codexhost launch-prefs set --surface <native-shell|codex-desktop> [--onboarding-completed true|false]
   codexhost web [--background] [--connect-devices] [--host <address>] [--port <port>] [--public-url <url>] [--trusted-proxy <addresses>] [--relay <control-host>]
+  codexhost web pair [--lang <zh|en>] [--relay <control-host> | --lan | --public-url <url> [--trusted-proxy <addresses>]] [--json] [--yes] [--non-interactive]
+  codexhost web ssh-handshake [--data <dir>] [--json]
   codexhost stop
   codexhost status
   codexhost autostart on|off|status
+  codexhost shortcut install|remove|status [--json]
+  codexhost macos-signing status|setup|remove [--app <path>] [--json]
   codexhost console
   codexhost update
   codexhost launch [--windows-direct] [--shim <absolute-file>] [--node <absolute-file>] [--host-runtime <absolute-file>] [--desktop-controller <absolute-file>] [--renderer <absolute-file>] [--pi <absolute-file>] [--custom-install <absolute-directory>]
-  codexhost desktop-screenshot
+  codexhost desktop-screenshot [--list-displays | --display <id>]
   codexhost broker install|status|stop|uninstall
   codexhost delegate --help
   codexhost host info|list ...
@@ -187,6 +221,7 @@ const USAGE: &str = "usage:
   codexhost delegate start ...
   codexhost thread send|cancel|read|wait|answer|watch|watches|list|file ...
   codexhost thread export <thread> (rarely needed)
+  codexhost group list|read|post|member ...
   codexhost client add|list|set|remove ...
   codexhost events ...";
 
@@ -238,16 +273,27 @@ fn read_bounded_loopback_url(reader: impl Read) -> Result<String, Box<dyn Error>
     Ok(value)
 }
 
+fn delegation_cli_command(
+    node: &Path,
+    host_runtime: &Path,
+    executable: &Path,
+    arguments: &[String],
+) -> Command {
+    let mut command = Command::new(node);
+    command
+        .arg(node_entrypoint_path(host_runtime))
+        .arg("--codexhost-delegation-cli")
+        .args(arguments)
+        .env(CODEXHOST_CLI_PATH_ENV, executable);
+    command
+}
+
 fn run_delegation_cli(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let executable = env::current_exe()?.canonicalize()?;
     let resources = InstalledResources::from_executable(&executable)?;
     let node = delegation_node(&resources.node, env::var_os(CODEXHOST_CLI_NODE_PATH_ENV))?;
-    let status = Command::new(&node)
-        .arg(node_entrypoint_path(&resources.host_runtime))
-        .arg("--codexhost-delegation-cli")
-        .args(arguments)
-        .env(CODEXHOST_CLI_PATH_ENV, &executable)
-        .status()?;
+    let status =
+        delegation_cli_command(&node, &resources.host_runtime, &executable, arguments).status()?;
     if status.success() {
         Ok(())
     } else {
@@ -947,19 +993,24 @@ fn supervise_desktop(
     startup_trace("Desktop Controller ready");
     let desktop_pid = desktop.root_snapshot().id;
     startup_trace("waiting for Host chain");
-    let host_ready = wait_for_host_chain(
+    let host_outcome = wait_for_host_chain_outcome(
         desktop.root_snapshot(),
         options,
+        None,
         Duration::from_secs(60),
         stopping,
     );
     if stopping()? {
         return stop_managed_desktop_for_update(&mut desktop, &mut controller);
     }
-    if !host_ready? {
+    let host_outcome = host_outcome?;
+    if let Some(error) = host_chain_failure_message(host_outcome) {
         let _ = stop_desktop_controller(&mut controller);
         let _ = desktop.shutdown(Duration::from_secs(2));
-        return Err("Codex Desktop did not start the codexhost Host chain before timeout".into());
+        return Err(error.into());
+    }
+    if host_outcome == HostChainWaitOutcome::Stopped {
+        return stop_managed_desktop_for_update(&mut desktop, &mut controller);
     }
     startup_trace("Host chain ready");
     runtime_instance::write_descriptor(descriptor_path, &descriptor)?;
@@ -1006,6 +1057,22 @@ fn supervise_desktop(
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn host_chain_failure_message(outcome: HostChainWaitOutcome) -> Option<&'static str> {
+    match outcome {
+        HostChainWaitOutcome::DesktopExited => {
+            Some("Codex Desktop exited before starting the codexhost Host chain")
+        }
+        HostChainWaitOutcome::TimedOut => {
+            Some("Codex Desktop did not start the codexhost Host chain before timeout")
+        }
+        HostChainWaitOutcome::DirectStockCliWithoutShim => {
+            Some("Codex Desktop started the official Codex CLI without the codexhost Shim")
+        }
+        HostChainWaitOutcome::Ready | HostChainWaitOutcome::Stopped => None,
     }
 }
 
@@ -1089,13 +1156,17 @@ fn supervise_desktop(
         }
         result => {
             let _ = stop_desktop_controller(&mut controller);
+            let desktop_exit_status = desktop.try_wait().ok().flatten();
             let _ = desktop.kill();
             let _ = desktop.wait();
             return match result {
                 Err(error) => Err(error),
                 Ok(HostChainWaitOutcome::DesktopExited) => {
-                    let message =
+                    let mut message =
                         "Codex Desktop exited before starting the codexhost Host chain".to_owned();
+                    if let Some(status) = desktop_exit_status.as_ref() {
+                        message.push_str(&format!(" (exit status: {status})"));
+                    }
                     if retryable_appx {
                         Err(Box::new(TransientAppxStartupError(message)))
                     } else {
@@ -1236,8 +1307,15 @@ fn desktop_environment(
         ));
     }
     environment.extend(desktop_path_overrides::forwarded(env::vars_os()));
+    if let Some(value) = env::var_os("CODEXHOST_CLAUDE_CODE_ENTRYPOINT") {
+        environment.push((OsString::from("CODEXHOST_CLAUDE_CODE_ENTRYPOINT"), value));
+    }
     #[cfg(target_os = "linux")]
     environment.extend(linux_wayland_runtime_environment(env::vars_os()));
+    #[cfg(target_os = "macos")]
+    if let Some(path) = macos_forwarded_path(codexhost_platform::user_shell_path()) {
+        environment.push((OsString::from("PATH"), path));
+    }
     #[cfg(target_os = "windows")]
     for name in ["PATH", "PATHEXT"] {
         if let Some(value) = env::var_os(name) {
@@ -1245,6 +1323,11 @@ fn desktop_environment(
         }
     }
     environment
+}
+
+#[cfg(target_os = "macos")]
+fn macos_forwarded_path(path: Option<OsString>) -> Option<OsString> {
+    path.filter(|value| value.to_str().is_some_and(|text| !text.is_empty()))
 }
 
 #[cfg(target_os = "linux")]
@@ -1602,7 +1685,7 @@ fn launch_gui(
                 console::stop_for_launch();
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(finalize_startup_error(error, windows_direct)),
         }
     }
 }
@@ -1729,10 +1812,11 @@ fn launch_presentation(arguments: &[String], terminal: bool) -> console::Present
 }
 
 fn is_launch_command(arguments: &[String]) -> bool {
-    matches!(
-        arguments.first().map(String::as_str),
-        None | Some(START_MENU_ARGUMENT | "launch" | "app")
-    )
+    arguments != ["app", "--update-recovery"]
+        && matches!(
+            arguments.first().map(String::as_str),
+            None | Some(START_MENU_ARGUMENT | "launch" | "app")
+        )
 }
 
 fn default_launch_options() -> LaunchOptions {
@@ -1764,15 +1848,13 @@ fn desktop_route(
     codex_installed: bool,
     shell_available: bool,
 ) -> DesktopRoute {
-    if shell_available {
-        return DesktopRoute::Onboarding;
-    }
     match preferences.filter(|prefs| prefs.onboarding_completed) {
         Some(prefs) => match prefs.default_desktop_surface {
             Surface::NativeShell => DesktopRoute::App,
             Surface::CodexDesktop if codex_installed => DesktopRoute::CodexDesktop,
             Surface::CodexDesktop => DesktopRoute::CodexUnavailable,
         },
+        None if shell_available => DesktopRoute::Onboarding,
         None if !codex_installed => DesktopRoute::RememberNative,
         None => DesktopRoute::CodexDesktop,
     }
@@ -1780,6 +1862,9 @@ fn desktop_route(
 
 fn launch_app(shell: Option<&Path>, onboarding: bool) -> Result<(), Box<dyn Error>> {
     services::open_app(shell, onboarding)?;
+    if onboarding {
+        startup_record::stage("Desktop Shell onboarding launched");
+    }
     startup_record::finish(StartupOutcome::Ready, None);
     console::show_for_launch(None);
     Ok(())
@@ -1790,6 +1875,9 @@ fn launch_default(interactive: bool) -> Result<(), Box<dyn Error>> {
         services::run("web", &[])?;
         startup_record::finish(StartupOutcome::Ready, None);
         return Ok(());
+    }
+    if !interactive {
+        shortcut::maybe_prompt_on_first_run();
     }
     let options = default_launch_options();
     autostart::refresh();
@@ -1844,8 +1932,18 @@ fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             let onboarding = match &arguments[1..] {
                 [] => false,
                 [flag] if flag == "--onboarding" => true,
+                [flag] if flag == "--update-recovery" => {
+                    let shell = InstalledResources::from_current_executable()?
+                        .desktop_shell
+                        .ok_or("Desktop Shell executable is missing from the installation")?;
+                    let data = startup_record::data_directory()
+                        .ok_or("User data directory is unavailable")?;
+                    service_update::ensure_start_allowed(&data)?;
+                    return desktop_shell::spawn_for_update(&shell, &data);
+                }
                 _ => return Err("usage: codexhost app [--onboarding]".into()),
             };
+            shortcut::maybe_prompt_on_first_run();
             autostart::refresh();
             start_launch_console(&default_launch_options());
             let installed = InstalledResources::from_current_executable()?;
@@ -1863,6 +1961,8 @@ fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             services::run(action, &arguments[1..])
         }
         Some("autostart") => autostart::run(&arguments[1..]),
+        Some("shortcut") => shortcut::run(&arguments[1..]),
+        Some("macos-signing") => macos_signing::run(&arguments[1..]),
         Some("console") if arguments.len() == 1 => run_console_command("open"),
         Some("update") if arguments.len() == 1 => run_console_command("update"),
         Some("update") => Err("update accepts no arguments".into()),
@@ -1895,18 +1995,17 @@ fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             codexhost_platform::open_external_url(&url).map_err(Into::into)
         }
         Some("open-loopback-url") => Err("open-loopback-url accepts no arguments".into()),
-        Some("desktop-screenshot") if arguments.len() == 1 => run_desktop_screenshot(),
-        Some("desktop-screenshot") => Err("desktop-screenshot accepts no arguments".into()),
+        Some("desktop-screenshot") => run_desktop_screenshot(&arguments[1..]),
         Some("host") if is_delegation_host_command(arguments) => run_delegation_cli(arguments),
         Some("host") => host_service::run(&arguments[1..]),
         Some("web-service") => web_service::run(&arguments[1..]),
+        Some("internal") => run_internal(&arguments[1..]),
         Some("proxy-environment") if arguments.len() == 1 => {
             system_proxy_environment::print_proxy_environment()
         }
         Some("proxy-environment") => Err("proxy-environment accepts no arguments".into()),
         Some("broker") => run_native_harness_broker_cli(&arguments[1..]),
-        Some("project") | Some("harness") | Some("delegate") | Some("thread") | Some("client")
-        | Some("events") => run_delegation_cli(arguments),
+        Some(command) if is_delegation_cli_command(command) => run_delegation_cli(arguments),
         _ => {
             usage();
             Err("invalid launcher arguments".into())
@@ -1915,10 +2014,20 @@ fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_desktop_screenshot() -> Result<(), Box<dyn Error>> {
-    let image = codexhost_platform::capture_primary_desktop()?;
-    std::io::stdout().lock().write_all(&image)?;
-    Ok(())
+fn run_desktop_screenshot(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    match codexhost_platform::parse_desktop_screenshot_args(arguments)? {
+        codexhost_platform::DesktopScreenshotCommand::ListDisplays => {
+            let displays = codexhost_platform::list_desktop_displays()?;
+            let encoded = codexhost_platform::serialize_desktop_displays(&displays)?;
+            std::io::stdout().lock().write_all(&encoded)?;
+            Ok(())
+        }
+        codexhost_platform::DesktopScreenshotCommand::Capture { display_id } => {
+            let image = codexhost_platform::capture_desktop(display_id)?;
+            std::io::stdout().lock().write_all(&image)?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1939,11 +2048,23 @@ fn resolve_windows_screenshot_helper(
 }
 
 #[cfg(target_os = "windows")]
-fn run_desktop_screenshot() -> Result<(), Box<dyn Error>> {
+fn run_desktop_screenshot(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let parsed = codexhost_platform::parse_desktop_screenshot_args(arguments)?;
     let executable = env::current_exe()?.canonicalize()?;
     let resources = InstalledResources::from_executable(&executable)?;
     let helper = resolve_windows_screenshot_helper(&executable, &resources)?;
     let mut command = Command::new(helper);
+    match parsed {
+        codexhost_platform::DesktopScreenshotCommand::ListDisplays => {
+            command.arg("--list-displays");
+        }
+        codexhost_platform::DesktopScreenshotCommand::Capture {
+            display_id: Some(id),
+        } => {
+            command.arg("--display").arg(id.to_string());
+        }
+        codexhost_platform::DesktopScreenshotCommand::Capture { display_id: None } => {}
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -1958,6 +2079,20 @@ fn run_desktop_screenshot() -> Result<(), Box<dyn Error>> {
     } else {
         std::process::exit(status.code().unwrap_or(1));
     }
+}
+
+fn run_internal(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    match arguments.first().map(String::as_str) {
+        Some("ssh-askpass") => ssh_askpass::run(&arguments[1..]),
+        _ => Err("usage: codexhost internal ssh-askpass [prompt...]".into()),
+    }
+}
+
+fn is_delegation_cli_command(command: &str) -> bool {
+    matches!(
+        command,
+        "project" | "harness" | "delegate" | "thread" | "client" | "events" | "group"
+    )
 }
 
 fn is_delegation_host_command(arguments: &[String]) -> bool {
@@ -2020,6 +2155,70 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_dispatches_to_delegation_cli() {
+        assert!(super::is_delegation_cli_command("group"));
+        assert!(!super::is_delegation_cli_command("broker"));
+        assert!(super::USAGE.contains("codexhost group list|read|post|member ..."));
+    }
+
+    #[test]
+    fn group_multi_segment_commands_forward_verbatim_to_delegation_cli() {
+        let cases: &[&[&str]] = &[
+            &["group", "list", "--thread", "thread-1", "--format", "json"],
+            &[
+                "group",
+                "member",
+                "rebind",
+                "746485d4-46a0-4ec6-b15f-c2fa5dec3030",
+                "--member",
+                "@alice",
+                "--thread",
+                "thread-2",
+                "--redeliver-from",
+                "3",
+                "--note",
+                "backup",
+            ],
+            &[
+                "group",
+                "post",
+                "746485d4-46a0-4ec6-b15f-c2fa5dec3030",
+                "--notice",
+                "--message",
+                "Seat moved to replacement Thread",
+            ],
+            &["group", "member", "rebind", "--help"],
+        ];
+        for raw_args in cases {
+            let args = raw_args
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>();
+            assert!(
+                crate::cli_help::subcommand_usage(&args).is_none(),
+                "launcher must not intercept {args:?}"
+            );
+            assert!(super::is_delegation_cli_command(&args[0]));
+            let command = super::delegation_cli_command(
+                Path::new("/bin/node"),
+                Path::new("/opt/codexhost/host-runtime.js"),
+                Path::new("/opt/codexhost/codexhost"),
+                &args,
+            );
+            let forwarded = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let mut expected = vec![
+                "/opt/codexhost/host-runtime.js".to_owned(),
+                "--codexhost-delegation-cli".to_owned(),
+            ];
+            expected.extend(args);
+            assert_eq!(forwarded, expected);
+        }
+    }
+
     use std::env;
     #[cfg(target_os = "windows")]
     use std::ffi::OsStr;
@@ -2076,7 +2275,25 @@ mod tests {
         validate_loopback_root_url,
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn confirmed_desktop_exit_has_a_distinct_message_from_host_chain_timeout() {
+        assert_eq!(
+            host_chain_failure_message(HostChainWaitOutcome::DesktopExited),
+            Some("Codex Desktop exited before starting the codexhost Host chain")
+        );
+        assert_eq!(
+            host_chain_failure_message(HostChainWaitOutcome::TimedOut),
+            Some("Codex Desktop did not start the codexhost Host chain before timeout")
+        );
+        assert_eq!(
+            host_chain_failure_message(HostChainWaitOutcome::Ready),
+            None
+        );
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::{DESKTOP_TREE_REFRESH_INTERVAL, desktop_tree_refresh_due};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::{HostChainWaitOutcome, host_chain_failure_message};
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn throttles_full_desktop_tree_refreshes() {
@@ -2157,12 +2374,15 @@ mod tests {
             (None, true, true, Onboarding),
             (None, true, false, CodexDesktop),
             (incomplete, false, true, Onboarding),
+            (incomplete, false, false, RememberNative),
             (incomplete, true, true, Onboarding),
-            (native, true, true, Onboarding),
+            (incomplete, true, false, CodexDesktop),
+            (native, false, true, App),
+            (native, true, true, App),
             (native, true, false, App),
-            (codex, true, true, Onboarding),
+            (codex, true, true, CodexDesktop),
             (codex, true, false, CodexDesktop),
-            (codex, false, true, Onboarding),
+            (codex, false, true, CodexUnavailable),
             (codex, false, false, CodexUnavailable),
         ] {
             assert_eq!(desktop_route(prefs, installed, shell), expected);
@@ -2325,6 +2545,72 @@ mod tests {
             super::macos_default_node(Some(&missing), missing.clone(), None),
             missing
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn appx_startup_error_message_includes_recovery_hint() {
+        use std::error::Error;
+        let error: Box<dyn Error> = Box::new(super::TransientAppxStartupError("boom".to_owned()));
+        let message = super::finalize_appx_startup_error(&error.to_string());
+        assert!(message.starts_with("boom\n"));
+        assert!(message.contains("--windows-direct"));
+        assert!(message.contains("administrator privileges"));
+        let default_path = super::startup_record::default_record_path();
+        if let Some(path) = default_path {
+            assert!(message.contains(&path.display().to_string()), "{message}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn appx_startup_error_message_includes_custom_data_directory() {
+        use std::error::Error;
+        const MARKER: &str = "CODEXHOST_TEST_APPX_HINT_DATA_DIR";
+        let data_dir = std::env::temp_dir().join("codexhost-appx-hint-data-dir");
+        if std::env::var_os(MARKER).is_none() {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "tests::appx_startup_error_message_includes_custom_data_directory",
+                ])
+                .env(MARKER, "1")
+                .env("CODEXHOST_DATA_DIR", &data_dir)
+                .output()
+                .expect("run isolated AppX hint test");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let error: Box<dyn Error> = Box::new(super::TransientAppxStartupError("boom".to_owned()));
+        let message = super::finalize_appx_startup_error(&error.to_string());
+        let expected = data_dir
+            .join("diagnostics")
+            .join("launcher-startup-v1.json");
+        assert!(
+            message.contains(&expected.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("--windows-direct"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn non_appx_startup_errors_are_passed_through() {
+        use std::error::Error;
+        let error: Box<dyn Error> = std::io::Error::other("desktop failed").into();
+        let message = error.to_string();
+        let passed = super::finalize_startup_error(error, false);
+        assert_eq!(passed.to_string(), message);
+        assert!(!passed.to_string().contains("--windows-direct"));
+
+        let appx: Box<dyn Error> = Box::new(super::TransientAppxStartupError("boom".to_owned()));
+        let direct = super::finalize_startup_error(appx, true);
+        assert_eq!(direct.to_string(), "boom");
+        assert!(!direct.to_string().contains("--windows-direct"));
     }
 
     #[test]
@@ -2818,6 +3104,78 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_environment_forwards_macos_resolved_path_and_skips_non_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        assert_eq!(super::macos_forwarded_path(None), None);
+        assert_eq!(super::macos_forwarded_path(Some(OsString::new())), None);
+        assert_eq!(
+            super::macos_forwarded_path(Some(OsString::from_vec(vec![
+                0xff, b'/', b'b', b'i', b'n'
+            ]))),
+            None
+        );
+        assert_eq!(
+            super::macos_forwarded_path(Some(OsString::from("/opt/homebrew/bin:/usr/bin"))),
+            Some(OsString::from("/opt/homebrew/bin:/usr/bin"))
+        );
+
+        const TEST: &str =
+            "tests::desktop_environment_forwards_macos_resolved_path_and_skips_non_utf8";
+        const MARKER: &str = "CODEXHOST_TEST_DESKTOP_ENV_MACOS_PATH";
+        if env::var_os(MARKER).is_some() {
+            let environment = desktop_environment(
+                &resolved_options(),
+                &runtime_control(),
+                Path::new("/Applications/codexhost.app/Contents/MacOS/codexhost"),
+                Path::new("/tmp/codexhost/desktop-runtime-v1.json"),
+                None,
+            );
+            assert_eq!(
+                environment
+                    .iter()
+                    .find(|(name, _)| name == "PATH")
+                    .map(|(_, value)| value),
+                Some(&OsString::from(
+                    "/opt/homebrew/bin:/Users/example/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                ))
+            );
+            return;
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "codexhost-desktop-env-path-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_shell = root.join("zsh");
+        std::fs::write(
+            &fake_shell,
+            "#!/bin/sh\nprintf '\\0CODEXHOST_LOGIN_PATH_V1\\0/opt/homebrew/bin:/Users/example/.local/bin:/usr/bin\\0'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(MARKER, "1")
+            .env("HOME", &root)
+            .env("SHELL", &fake_shell)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(status.success());
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn desktop_environment_forwards_windows_command_search_variables() {
@@ -2858,6 +3216,7 @@ mod tests {
                 .env("CODEX_HOME", root.join("codex"))
                 .env("CODEX_ELECTRON_USER_DATA_PATH", root.join("electron"))
                 .env("CODEXHOST_DEV_VERSION", "0.12.0")
+                .env("CODEXHOST_CLAUDE_CODE_ENTRYPOINT", "cli")
                 .env("OPENAI_API_KEY", "synthetic-not-forwarded")
                 .env_remove(super::REMOTE_SSH_MANAGED_ENV)
                 .output()
@@ -2883,6 +3242,7 @@ mod tests {
             "CODEX_HOME",
             "CODEX_ELECTRON_USER_DATA_PATH",
             "CODEXHOST_DEV_VERSION",
+            "CODEXHOST_CLAUDE_CODE_ENTRYPOINT",
         ] {
             assert!(
                 environment.contains(&(
